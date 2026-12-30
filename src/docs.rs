@@ -336,24 +336,27 @@ pub fn index(
     let previous = root
         .read(layout::DOCS_INDEX_FILE)?
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let unclaimed = index["documents"].as_array().map_or(0, |d| {
-        d.iter()
-            .filter(|e| e["entities"].as_array().is_none_or(Vec::is_empty))
-            .count()
-    });
-    let mut out = json!({
-        "profile": profile.as_str(),
-        "source": address.to_string(),
-        "dry_run": args.dry_run,
-        "count": index["count"],
-        "unclaimed": unclaimed,
-        "previous_count": previous.as_ref().map(|p| p["count"].clone()),
-        "generated_at": index["generated_at"],
-        "stale_after": index["stale_after"],
-        "written": false,
-    });
+    // The run's report, from the index it describes.
+    let report = |index: &Value, written: bool| {
+        let unclaimed = index["documents"].as_array().map_or(0, |d| {
+            d.iter()
+                .filter(|e| e["entities"].as_array().is_none_or(Vec::is_empty))
+                .count()
+        });
+        json!({
+            "profile": profile.as_str(),
+            "source": address.to_string(),
+            "dry_run": args.dry_run,
+            "count": index["count"],
+            "unclaimed": unclaimed,
+            "previous_count": previous.as_ref().map(|p| p["count"].clone()),
+            "generated_at": index["generated_at"],
+            "stale_after": index["stale_after"],
+            "written": written,
+        })
+    };
     if args.dry_run {
-        return Ok(out);
+        return Ok(report(&index, false));
     }
     confirm(&format!(
         "Write the docs index of {} document(s) to the data root `{}`?",
@@ -384,8 +387,7 @@ pub fn index(
     let text = serde_json::to_string_pretty(&index)
         .map_err(|e| CliError::Other(format!("serializing: {e}")))?;
     root.write(layout::DOCS_INDEX_FILE, &(text + "\n"))?;
-    out["written"] = json!(true);
-    Ok(out)
+    Ok(report(&index, true))
 }
 
 /// The index's age: when it was made and whether it is stale now. No index
@@ -765,7 +767,17 @@ mod tests {
                 .unwrap();
                 Ok(())
             };
-            index(&cli, &g.gdrv, &profile(), &args, NOW, &lock_dir, &mut ask).unwrap();
+            let out = index(&cli, &g.gdrv, &profile(), &args, NOW, &lock_dir, &mut ask).unwrap();
+            // Before the prompt one document was claimed; the entities now
+            // claim none, and the report says what was written.
+            assert_eq!(out["unclaimed"], 2, "{out}");
+            assert_eq!(out["written"], true);
+            let root = Root::open(&h.cli(), &profile()).unwrap();
+            let written: Value =
+                serde_json::from_str(&root.read(layout::DOCS_INDEX_FILE).unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(out["generated_at"], written["generated_at"]);
+            assert_eq!(out["count"], written["count"]);
             let fresh = status(&h.cli(), &profile(), NOW).unwrap();
             assert_eq!(
                 fresh["stale_reason"],
