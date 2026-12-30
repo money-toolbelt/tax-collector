@@ -229,6 +229,62 @@ would have nothing to write is exit 6 without it too. One pull runs at a
 time on a Mac: a second is refused (`pull_running`), not queued. Each
 capture is written as soon as it is read.
 
+## Schedule
+
+```sh
+taxc schedule install --profile <NAME> [--every-hours 24]
+taxc schedule status --profile <NAME>
+taxc schedule uninstall --profile <NAME>
+```
+
+`install` writes two LaunchAgents to `~/Library/LaunchAgents` and loads them
+in the owner's own session (`launchctl bootstrap gui/<uid>`), never as root:
+
+| Job | Label | Runs | Log |
+|---|---|---|---|
+| `pull` | `com.piekstra.taxc.pull.<NAME>` | `taxc --json pull --profile <NAME> --force` | `~/.local/state/taxc/pull-<NAME>.log` |
+| `docs-index` | `com.piekstra.taxc.docs-index.<NAME>` | `taxc --json docs index --profile <NAME> --force` | `~/.local/state/taxc/docs-index-<NAME>.log` |
+
+Both run every `--every-hours` (1 to 168, 24 by default), with the `PATH` of
+the shell that installed them so they find the provider CLIs and gdrv. They
+do not run at load. Each run appends its JSON report to its log. Installing
+again replaces both; `install` and `uninstall` ask first, and without a
+terminal need `--force`. `status` (`tax-schedule/v1`) reads each agent's
+plist and `launchctl print`: installed, loaded, the interval, the last exit
+code, and the log's size and time.
+
+A scheduled run has no terminal, so a Keychain read that needs a person waits
+60 seconds and ends in exit 3. That run's report says which sign-in needs
+the owner, and the next run asks again; it does not retry inside a run.
+After a new taxc build, run one pull by hand first so its Keychain dialog
+can be answered with Always Allow.
+
+## Doctor
+
+```sh
+taxc doctor --profile <NAME>
+```
+
+Checks what a scheduled pull needs, in order, and says what to do about each
+(`tax-doctor/v1`). It changes nothing. Exit 1 when a check fails, 0 when
+each is `ok` or `warn`.
+
+| Check | Looks at |
+|---|---|
+| `sign-in` | taxc's Drive profile is configured (no Keychain read) |
+| `data-root` | exactly one folder carries the mark |
+| `settings` | `collector.json` reads and names Tax Docs |
+| `docs-index` | `docs-index.json` is there and not stale, by any `stale_reason` |
+| `entities` | `entities.json` reads (only when it does not) |
+| `last-pull` | `collector-status.json`: when, and which captures did not come in |
+| `gdrv` | on `PATH`, and its `--version` |
+| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version` |
+| `schedule:pull`, `schedule:docs-index` | each LaunchAgent is installed and loaded, and its last exit |
+
+The `data-root` check and those after it read Drive, which may raise taxc's
+Keychain dialog once. A CLI's version is read with `--version`, which reads
+no Keychain. A pull older than 48 hours is a warning.
+
 ## Output and exit codes
 
 Every command prints one JSON document with `--json`, tagged
