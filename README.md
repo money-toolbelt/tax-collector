@@ -62,8 +62,8 @@ taxc root --profile <NAME>          # its id, name and files (tax-data-root/v1)
 |---|---|
 | `entities.json`, `facts.json`, `estimates/`, `positions/`, `trades/`, … | The predecessor's state, as tax-engine reads it |
 | `collector.json` (`tax-collector-settings/v1`) | The owner's settings: where Tax Docs is (`tax_docs`, a gdrv address) and how old the docs index may get (`docs_index.max_age_hours`) |
-| `docs-index.json` (`tax-docs-index/v1`) | Each document of Tax Docs with its Drive id and link, `generated_at`, and `stale_after` |
-| `migration.json` (`tax-migration/v1`) | The last migration's counts, and its first source (`first_from`) |
+| `docs-index.json` (`tax-docs-index/v1`) | Each document of Tax Docs with its Drive id and link, the entities that claim it and the forms its filename carries (`entities`, `forms`), what it was attributed with (`attribution`: `entities_md5`, `error`), `generated_at`, and `stale_after`. When a reader treats it as out of date is under [Docs index](#docs-index) |
+| `migration.json` (`tax-migration/v1`) | The last migration's time (`migrated_at`), counts, and first source (`first_from`), with `complete: true`. While a first migration has not finished it holds only `started_at`, `from`, `first_from` and `complete: false`. A record without `complete` is a finished one, written before taxc recorded it |
 
 ## Migration
 
@@ -87,8 +87,10 @@ family Drive CLI, with gdrv's own sign-in. It runs only gdrv's read commands
 - **Skipped**: the predecessor's `README.md` marker, its other `exports/`
   reports, and any path that two items share.
 
-Each file is checked before anything is written: the md5 of the bytes read
-must match the listing's, or the run stops (exit 5) with nothing written. A
+Each file is checked before anything is copied: the md5 of the bytes read
+must match the listing's, or the run stops (exit 5) before any file is
+copied. A first migration has by then written only its source record
+(`migration.json` with `complete: false`). A
 file the listing gives no md5 for is copied and named in `unverified`. A
 `collector.json` that does not read stops the run first, in a dry run too.
 
@@ -96,7 +98,10 @@ A data root has one source. A run whose `--from` differs from the one
 `collector.json` records (`tax_docs`), or, when it records none, the one
 `migration.json` records (`first_from`), is refused (exit 2,
 `other_source`) before the source is listed. A `migration.json` that does
-not read stops the run, as a `collector.json` does.
+not read stops the run, as a `collector.json` does. A first migration
+records its source (`migration.json` with `complete: false`) before it
+reads or copies anything, so one stopped part way still keeps to it. A
+record without `complete` is a finished one.
 
 It can run again at any time. A file whose md5 matches is `unchanged`, and
 its bytes are not read. A file the data root holds with other bytes is
@@ -111,12 +116,17 @@ otherwise).
 the plan copies; `copied` how many were read and written, and `uploaded` how
 many of those Drive did not already hold (both 0 in a dry run); `root` is
 `null` until there is a data root, and `root_made` says this run made it;
-`docs_index` is `null` in a dry run.
+`docs_index` is `null` in a dry run. An `entities.json` that does not read,
+or that Drive fails to give, does not stop a migration: the documents are left unattributed, the index
+records why (and so reads as stale), and `docs_index.attribution_error`
+says so.
 
 A gdrv failure keeps gdrv's exit code. If gdrv ends but something it
 started keeps its output open for more than 2 seconds, taxc stops it and
 refuses the answer as possibly short (exit 5). taxc stops the gdrv
-processes it runs when it gets SIGINT, SIGTERM or SIGHUP. Exit 3 is gdrv's sign-in or its
+processes it runs when it gets SIGINT, SIGTERM or SIGHUP, except a signal
+it was started ignoring (`nohup`), which it keeps ignoring. Exit 3 is
+gdrv's sign-in or its
 Keychain dialog: answer the dialog, and do not run the migration again at
 once.
 
@@ -135,11 +145,27 @@ The documents stay where they are, in Tax Docs; the index links each one
 name, path, year, place (`year`, `inbox` or `other`), kind, size, time,
 md5 and link, the entities that claim it (`entities`, by tax-engine's own
 rule, the one its checklist uses) and the forms its filename carries for
-them (`forms`). The index records `generated_at` and `stale_after`
-(`docs_index.max_age_hours` in `collector.json`, 7 days by default); past
-`stale_after` a reader treats it as out of date. `taxc docs status` says
-whether it is (`tax-docs-status/v1`). Settings that name no tree, or no
-index yet, are exit 4.
+them (`forms`). It asks before writing; without a terminal it needs
+`--force`. `--dry-run` writes nothing. An `entities.json` that does not
+read stops it before the tree is listed.
+
+The index records `generated_at`, `stale_after`
+(`docs_index.max_age_hours` in `collector.json`, 7 days by default) and
+`attribution`: `entities_md5`, the md5 of the `entities.json` it was
+attributed with as hex (the md5 of the file's bytes, which is Drive's own
+`md5Checksum` for it; `null` when there was none), and `error`, why the
+entities did not read (`null` when they did). Any reader of the index (the
+portal included) treats it as out of date when one of these holds; `taxc docs
+status` (`tax-docs-status/v1`) says which (`stale_reason`):
+
+| `stale_reason` | When |
+|---|---|
+| `unattributed` | It has no `attribution` (made before taxc wrote one) |
+| `attribution_failed` | `attribution.error` is not `null` |
+| `entities_changed` | `attribution.entities_md5` is not the md5 of `entities.json` now: changed, added or removed since |
+| `expired` | Past `stale_after`, or it gives none in the form `YYYY-MM-DDTHH:MM:SSZ` |
+
+Settings that name no tree, or no index yet, are exit 4.
 
 ## Pull
 

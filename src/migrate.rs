@@ -278,6 +278,19 @@ pub fn run(
     out["root"] = json!({"id": root.folder.id, "name": root.folder.name});
     out["root_made"] = json!(made);
 
+    // The source is recorded before anything is copied, so a run stopped
+    // part way leaves a data root that still refuses another source.
+    if recorded.is_none() {
+        let started = json!({
+            "schema": layout::MIGRATION_SCHEMA,
+            "started_at": pk_cli_core::dates::fmt_rfc3339(now),
+            "from": from.to_string(),
+            "first_from": first_from,
+            "complete": false,
+        });
+        root.write(layout::MIGRATION_FILE, &pretty(&started)?)?;
+    }
+
     // Read what is to be copied, a few at a time, each checked against the
     // listing's md5 before anything is written.
     let read = read_all(gdrv, from, &to_copy)?;
@@ -302,15 +315,19 @@ pub fn run(
     }
 
     // The entities just copied attribute the documents. Ones that do not
-    // read leave the index unattributed rather than stop a migration whose
-    // state is already written; `taxc docs index` names the fault.
-    let entities = docs::entities(&root).unwrap_or_default();
+    // read, or a Drive failure reading them, do not stop a migration whose
+    // state is already written: the index records why (so it reads as
+    // stale), and so does the output.
+    let attribution = docs::Attribution::read(&root).unwrap_or_else(|e| docs::Attribution {
+        error: Some(format!("reading {}: {e}", tax_core::store::ENTITIES_FILE)),
+        ..docs::Attribution::default()
+    });
     let index = docs::build(
         &items,
         &from.folder,
         now,
         docs::max_age_hours(settings.as_ref()),
-        &entities,
+        &attribution,
     );
     root.write(layout::DOCS_INDEX_FILE, &pretty(&index)?)?;
 
@@ -319,6 +336,7 @@ pub fn run(
         "migrated_at": pk_cli_core::dates::fmt_rfc3339(now),
         "from": from.to_string(),
         "first_from": first_from,
+        "complete": true,
         "copied": read.len(),
         "unverified": unverified,
         "unchanged": count(Fate::Unchanged),
@@ -335,6 +353,7 @@ pub fn run(
         "count": index["count"],
         "generated_at": index["generated_at"],
         "stale_after": index["stale_after"],
+        "attribution_error": attribution.error,
     });
     Ok(out)
 }
@@ -445,6 +464,12 @@ pub fn render(v: &Value) {
             v["docs_index"]["count"],
             v["docs_index"]["stale_after"].as_str().unwrap_or("?")
         );
+        if let Some(e) = v["docs_index"]["attribution_error"].as_str() {
+            println!(
+                "the documents were not attributed to entities ({e}); the index reads as stale \
+                 until `taxc docs index` runs with entities.json put right"
+            );
+        }
         if v["differs"].as_u64().unwrap_or(0) > 0
             && !v["files"]
                 .as_array()
@@ -567,6 +592,7 @@ mod tests {
         assert_eq!(v["copied"], 4);
         assert_eq!(v["settings_written"], true);
         assert_eq!(v["docs_index"]["count"], 3);
+        assert_eq!(v["docs_index"]["attribution_error"], Value::Null);
         assert_eq!(
             state_paths(&h),
             vec![
@@ -708,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_reads_back_with_other_bytes_stops_the_run_before_any_write() {
+    fn a_file_that_reads_back_with_other_bytes_stops_the_run_before_any_copy() {
         let h = Harness::new();
         h.signed_in();
         let g = FakeGdrv::new();
@@ -720,7 +746,8 @@ mod tests {
         let err = attempt(&h, &g, false, false).unwrap_err();
         assert_eq!(err.exit_code(), 5, "{err}");
         assert!(err.to_string().contains("facts.json"));
-        assert!(held(&h).is_empty(), "{:?}", held(&h));
+        // Only the source record, written before anything is read.
+        assert_eq!(held(&h), vec!["migration.json"]);
     }
 
     #[test]
@@ -733,7 +760,7 @@ mod tests {
         g.serve(&id, "e30=", None, "base64");
         let err = attempt(&h, &g, false, false).unwrap_err();
         assert_eq!(err.exit_code(), 1, "{err}");
-        assert!(held(&h).is_empty());
+        assert_eq!(held(&h), vec!["migration.json"]);
     }
 
     #[test]
@@ -884,6 +911,81 @@ mod tests {
         let record: Value =
             serde_json::from_str(&root.read(layout::MIGRATION_FILE).unwrap().unwrap()).unwrap();
         assert_eq!(record["first_from"], ADDRESS);
+    }
+
+    #[test]
+    fn a_first_run_stopped_part_way_still_keeps_to_its_source() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let gone = g.file("positions/2026-12-02/example.json", "{}\n");
+        g.unserve(&gone);
+        let mut a = args(false, false);
+        let (profile, from) = check(&h.cli(), &a).unwrap();
+        let env = Env {
+            now: NOW,
+            lock_dir: h.tmp.path(),
+        };
+        let mut yes = |_: &str| Ok(());
+        let err = run(&h.cli(), &g.gdrv, &profile, &from, &a, &env, &mut yes).unwrap_err();
+        assert_eq!(err.exit_code(), 4, "{err}");
+        let root = Root::open(&h.cli(), &profile).unwrap();
+        let record: Value =
+            serde_json::from_str(&root.read(layout::MIGRATION_FILE).unwrap().unwrap()).unwrap();
+        assert_eq!(record["first_from"], ADDRESS);
+        assert_eq!(record["complete"], false);
+        assert!(root.read(layout::SETTINGS_FILE).unwrap().is_none());
+
+        a.from = "gdrive:owner/folderSource2".into();
+        let (profile, other) = check(&h.cli(), &a).unwrap();
+        let err = run(&h.cli(), &g.gdrv, &profile, &other, &a, &env, &mut yes).unwrap_err();
+        assert_eq!(err.reason(), Some(OTHER_SOURCE));
+    }
+
+    #[test]
+    fn entities_drive_does_not_give_leave_the_index_marked_too() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        // A first run reads nothing from the data root before the copy, so
+        // the first download is the entities' read for attribution.
+        h.fake.fail_next(
+            "alt=media",
+            400,
+            "badRequest",
+            1,
+            pk_cli_drive::google::fake::When::Before,
+        );
+        let v = migrate(&h, &g, false, false);
+        assert_eq!(v["copied"], 4);
+        let error = v["docs_index"]["attribution_error"].as_str().unwrap();
+        assert!(error.starts_with("reading entities.json"), "{error}");
+        let root = Root::open(&h.cli(), &ProfileName::parse(PROFILE).unwrap()).unwrap();
+        let record: Value =
+            serde_json::from_str(&root.read(layout::MIGRATION_FILE).unwrap().unwrap()).unwrap();
+        assert_eq!(record["complete"], true);
+    }
+
+    #[test]
+    fn entities_that_do_not_read_leave_the_index_marked_and_say_so() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        g.file("entities.json", "{ torn\n");
+        g.document("inbox/scan.pdf", 384);
+        let v = migrate(&h, &g, false, false);
+        assert!(v["docs_index"]["attribution_error"].is_string(), "{v}");
+        let root = Root::open(&h.cli(), &ProfileName::parse(PROFILE).unwrap()).unwrap();
+        let index: Value =
+            serde_json::from_str(&root.read(layout::DOCS_INDEX_FILE).unwrap().unwrap()).unwrap();
+        assert!(index["attribution"]["error"].is_string());
+        let md5 = docs::entities_md5(&root).unwrap();
+        assert_eq!(
+            docs::stale_reason(&index, NOW, md5.as_deref()),
+            Some("attribution_failed")
+        );
     }
 
     #[test]

@@ -365,6 +365,11 @@ esac
             id
         }
 
+        /// The file `id` is listed but no longer served: `cat` answers exit 4.
+        pub fn unserve(&self, id: &str) {
+            std::fs::remove_file(self.dir.path().join("files").join(id)).unwrap();
+        }
+
         /// Each later call leaves something running that holds its output.
         pub fn leak(&self) {
             std::fs::write(self.dir.path().join("leak"), "").unwrap();
