@@ -10,7 +10,7 @@
 //! | `last-pull` | `collector-status.json`: when, and what failed |
 //! | `entities` | `entities.json` reads (only when it does not) |
 //! | `gdrv` | on `PATH`, and its version |
-//! | `provider:<cli>` | each CLI the entities link: on `PATH`, and its version. A name that is not a bare file name fails as `provider:"<name>"`, unrun |
+//! | `provider:<cli>` | each CLI the entities link: on `PATH`, and its version. A missing CLI that a plain pull does not run (no capture reads it, or its entities are all inactive) is `ok`, with the reason. A name that is not a bare file name fails as `provider:"<name>"`, unrun |
 //! | `schedule` | the LaunchAgent is installed, its taxc is there, it is loaded, and its last exit |
 //!
 //! Each check's `remedy` is a command to run, or null; what to do by hand is
@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use crate::docs;
 use crate::layout;
 use crate::process;
+use crate::pull;
 use crate::root::{self, Found, Root};
 use crate::schedule;
 
@@ -146,7 +147,8 @@ fn bare_name(name: &str) -> bool {
 
 pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value, CliError> {
     let mut checks = Checks(Vec::new());
-    let mut linked: Vec<String> = Vec::new();
+    // Each CLI the entities link, and why a plain pull does not run it.
+    let mut linked: Vec<(String, Option<String>)> = Vec::new();
 
     let signed_in = match cli.require_configured(profile) {
         Ok(()) => {
@@ -217,7 +219,7 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
         env,
         "install the family Drive CLI (piekstra/drive-cli) and sign it in",
     );
-    for cli in &linked {
+    for (cli, not_run) in &linked {
         if !bare_name(cli) {
             checks.add(
                 &format!("provider:{cli:?}"),
@@ -230,13 +232,23 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
             );
             continue;
         }
-        cli_check(
-            &mut checks,
-            &format!("provider:{cli}"),
-            cli,
-            env,
-            "install it: the entities link it",
-        );
+        let name = format!("provider:{cli}");
+        match not_run {
+            // Nothing runs it, so a missing CLI breaks nothing.
+            Some(why) if locate(cli, env.bin_dir).is_none() => checks.add(
+                &name,
+                Level::Ok,
+                format!("`{cli}` is not on PATH; a pull does not run it ({why})"),
+                None,
+            ),
+            _ => cli_check(
+                &mut checks,
+                &name,
+                cli,
+                env,
+                "install it: the entities link it",
+            ),
+        }
     }
 
     schedule_check(&mut checks, env.places, profile);
@@ -309,7 +321,7 @@ fn root_checks(
     root: &Root,
     profile: &ProfileName,
     now: i64,
-    linked: &mut Vec<String>,
+    linked: &mut Vec<(String, Option<String>)>,
 ) {
     let read = |rel: &str| -> Result<Option<Result<Value, String>>, CliError> {
         Ok(root
@@ -476,8 +488,9 @@ fn root_checks(
             }
             for e in &a.entities {
                 if let Some(cli) = e.linked_cli() {
-                    if !linked.iter().any(|c| c == cli) {
-                        linked.push(cli.to_string());
+                    if !linked.iter().any(|(c, _)| c == cli) {
+                        let reason = pull::not_run_reason(&a.entities, cli);
+                        linked.push((cli.to_string(), reason));
                     }
                 }
             }
@@ -592,7 +605,10 @@ mod tests {
             "entities.json",
             &json!({"schema": "tax-entities/v1", "entities": [
                 {"id": "e1", "name": "Invented", "kind": "brokerage", "source_cli": "exa"},
-                {"id": "e2", "name": "Invented two", "kind": "bank", "source_cli": "exb"}]})
+                {"id": "e2", "name": "Invented two", "kind": "bank", "source_cli": "exb"},
+                {"id": "e3", "name": "Invented three", "kind": "brokerage", "source_cli": "rhd"},
+                {"id": "e4", "name": "Invented four", "kind": "brokerage", "source_cli": "alp",
+                 "status": "closed"}]})
             .to_string(),
         )
         .unwrap();
@@ -626,7 +642,18 @@ mod tests {
             .unwrap()
             .contains("exb: needs-login"));
         assert_eq!(check(&v, "provider:exa")["detail"], "exa 1.2.3");
-        assert_eq!(check(&v, "provider:exb")["status"], "fail");
+        // No capture reads `exb`, and `alp`'s entity is closed: a plain
+        // pull runs neither, so their absence is no failure. `rhd` is run.
+        assert_eq!(check(&v, "provider:exb")["status"], "ok");
+        assert_eq!(
+            check(&v, "provider:exb")["detail"],
+            "`exb` is not on PATH; a pull does not run it (no capture reads it)"
+        );
+        assert_eq!(
+            check(&v, "provider:alp")["detail"],
+            "`alp` is not on PATH; a pull does not run it (its entities are closed)"
+        );
+        assert_eq!(check(&v, "provider:rhd")["status"], "fail");
         assert_eq!(check(&v, "schedule")["status"], "ok");
         assert_eq!(v["status"], "fail");
 

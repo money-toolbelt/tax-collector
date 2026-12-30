@@ -306,7 +306,7 @@ and the others still run. Each check's `remedy` is a command to run, or
 | `last-pull` | `collector-status.json`: when, and which captures did not come in |
 | `entities` | `entities.json` reads (only when it does not) |
 | `gdrv` | on `PATH`, and its `--version` |
-| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version`. A name that is not a bare file name is never run: it fails as `provider:"<name>"` |
+| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version`. A missing CLI that a plain pull does not run (no capture reads it, or its entities are all inactive) is `ok`, with the reason. A name that is not a bare file name is never run: it fails as `provider:"<name>"` |
 | `schedule` | the LaunchAgent is installed, the taxc it runs is there, launchd could be asked, it is loaded, and its last exit |
 
 The `data-root` check and those after it read Drive, which may raise taxc's
