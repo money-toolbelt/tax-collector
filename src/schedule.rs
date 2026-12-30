@@ -100,6 +100,9 @@ pub struct Places {
     pub agents: PathBuf,
     pub state: PathBuf,
     pub launchctl: PathBuf,
+    /// How long a failed `launchctl bootstrap` waits before it is tried
+    /// again: launchd may still be taking down the agent `bootout` stopped.
+    pub retry_wait: std::time::Duration,
 }
 
 impl Places {
@@ -113,6 +116,7 @@ impl Places {
                 .unwrap_or_else(|| home.join("Library/LaunchAgents")),
             state: var("TAXC_STATE_DIR").unwrap_or_else(|| home.join(".local/state/taxc")),
             launchctl: var("TAXC_LAUNCHCTL").unwrap_or_else(|| PathBuf::from("/bin/launchctl")),
+            retry_wait: std::time::Duration::from_secs(2),
         })
     }
 
@@ -288,18 +292,28 @@ fn private_log(places: &Places, profile: &ProfileName) -> Result<PathBuf, CliErr
     Ok(log)
 }
 
+/// How many times a bootstrap is tried.
+const BOOTSTRAP_TRIES: u32 = 3;
+
 fn bootstrap(places: &Places, file: &Path) -> Result<(), String> {
     let domain = format!("gui/{}", uid());
-    match launchctl(places, &["bootstrap", &domain, &file.to_string_lossy()]) {
-        Ok(ran) if ran.code == Some(0) => Ok(()),
-        Ok(ran) => Err(format!(
-            "`launchctl bootstrap {domain} {}` exited {:?}: {}",
-            file.display(),
-            ran.code,
-            String::from_utf8_lossy(&ran.stderr).trim()
-        )),
-        Err(e) => Err(e.to_string()),
+    let mut last = String::new();
+    for attempt in 0..BOOTSTRAP_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(places.retry_wait);
+        }
+        last = match launchctl(places, &["bootstrap", &domain, &file.to_string_lossy()]) {
+            Ok(ran) if ran.code == Some(0) => return Ok(()),
+            Ok(ran) => format!(
+                "`launchctl bootstrap {domain} {}` exited {:?}: {}",
+                file.display(),
+                ran.code,
+                String::from_utf8_lossy(&ran.stderr).trim()
+            ),
+            Err(e) => e.to_string(),
+        };
     }
+    Err(format!("{last} ({BOOTSTRAP_TRIES} tries)"))
 }
 
 /// Write the agent and load it, replacing one already loaded. If the new
@@ -313,6 +327,13 @@ pub fn install(
     if !(1..=168).contains(&every_hours) {
         return Err(CliError::Usage(format!(
             "--every-hours {every_hours}: from 1 to 168"
+        )));
+    }
+    // launchd runs the agent from `/`, so a relative path would never start.
+    if !exe.is_absolute() {
+        return Err(CliError::Usage(format!(
+            "{} is not an absolute path",
+            exe.display()
         )));
     }
     let log = private_log(places, profile)?;
@@ -509,33 +530,53 @@ pub fn run_exit(pull: i32, docs: i32) -> i32 {
 }
 
 /// Keep a log to its last `keep` lines. launchd appends to it, so the
-/// next write lands after what is kept.
+/// next write lands after what is kept. Bytes, not text: a provider's
+/// stderr in the log need not be UTF-8. No log is nothing to trim.
 pub fn trim_log(path: &Path, keep: usize) -> std::io::Result<()> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(());
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= keep {
+    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let lines = body.split(|b| *b == b'\n').count();
+    if lines <= keep {
         return Ok(());
     }
-    let mut kept = lines[lines.len() - keep..].join("\n");
-    kept.push('\n');
-    std::fs::write(path, kept)
+    let cut = body
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(lines - keep - 1)
+        .map_or(0, |(i, _)| i + 1);
+    std::fs::write(path, &bytes[cut..])
 }
 
 /// A pull, then the docs index, as the agent runs them. Each step's
 /// failure is reported and the next still runs.
-pub fn run(drive: &DriveCli, profile: &ProfileName, now: i64) -> (Value, i32) {
+///
+/// Both hold the pull's lock in `lock_dir`, so neither runs while another
+/// pull or index does. `gdrv` is the located gdrv, or why it was not found.
+pub fn run(
+    drive: &DriveCli,
+    profile: &ProfileName,
+    now: i64,
+    lock_dir: &Path,
+    gdrv: Result<gdrv::Gdrv, CliError>,
+) -> (Value, i32) {
     let pull_args = pull::PullArgs {
         profile: Some(profile.to_string()),
         force: true,
         ..pull::PullArgs::default()
     };
-    let pulled = pull::Env::today(now).and_then(|env| {
-        let checked = pull::check(drive, &pull_args, &env)?;
-        let mut ask = |prompt: &str| confirm::confirm(true, prompt);
-        pull::run(drive, &checked, &pull_args, &env, &mut ask)
-    });
+    let env = pull::Env::at(now, lock_dir.to_path_buf());
+    let pulled = {
+        let checked = pull::check(drive, &pull_args, &env);
+        checked.and_then(|checked| {
+            let mut ask = |prompt: &str| confirm::confirm(true, prompt);
+            pull::run(drive, &checked, &pull_args, &env, &mut ask)
+        })
+    };
     let (pull, pull_exit) = match pulled {
         Ok(outcome) => (pull_summary(&outcome.dto, outcome.exit), outcome.exit),
         Err(e) => (failed(&e), e.exit_code()),
@@ -545,9 +586,9 @@ pub fn run(drive: &DriveCli, profile: &ProfileName, now: i64) -> (Value, i32) {
         dry_run: false,
         force: true,
     };
-    let indexed = gdrv::Gdrv::locate().and_then(|gdrv| {
+    let indexed = gdrv.and_then(|gdrv| {
         let mut ask = |prompt: &str| confirm::confirm(true, prompt);
-        docs::index(drive, &gdrv, profile, &docs_args, now, &mut ask)
+        docs::index(drive, &gdrv, profile, &docs_args, now, lock_dir, &mut ask)
     });
     let (docs, docs_exit) = match indexed {
         Ok(v) => (docs_summary(&v), 0),
@@ -561,6 +602,7 @@ pub fn run(drive: &DriveCli, profile: &ProfileName, now: i64) -> (Value, i32) {
             "exit": exit,
             "pull": pull,
             "docs_index": docs,
+            "log_trim_error": Value::Null,
         }),
         exit,
     )
@@ -589,6 +631,7 @@ mod tests {
             agents: dir.join("agents"),
             state: dir.join("state"),
             launchctl: script(dir, "launchctl", launchctl_body),
+            retry_wait: std::time::Duration::ZERO,
         }
     }
 
@@ -596,7 +639,7 @@ mod tests {
     fn logging(dir: &Path, print: &str, bootstrap_exit: i32) -> (Places, PathBuf) {
         let log = dir.join("launchctl.log");
         let body = format!(
-            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) {print} ;;\n  bootstrap) exit {bootstrap_exit} ;;\nesac\nexit 0",
+            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) {print} ;;\n  bootstrap) echo 'Bootstrap failed: 5: Input/output error' >&2; exit {bootstrap_exit} ;;\nesac\nexit 0",
             log.display()
         );
         (places(dir, &body), log)
@@ -691,9 +734,12 @@ mod tests {
                 .unwrap()
                 .matches("bootstrap ")
                 .count(),
-            3,
-            "one good load, the failed one, and the old one again"
+            1 + 2 * BOOTSTRAP_TRIES as usize,
+            "one good load, then each try of the new one and of the old one again"
         );
+
+        assert!(err.to_string().contains("(3 tries)"), "{err}");
+        assert!(err.to_string().contains("Input/output error"), "{err}");
 
         let fresh = tempfile::tempdir().unwrap();
         let (bad, _) = logging(fresh.path(), "exit 113", 5);
@@ -764,5 +810,128 @@ mod tests {
         trim_log(&log, 3).unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "7\n8\n9\n");
         trim_log(&dir.path().join("none"), 3).unwrap();
+    }
+
+    #[test]
+    fn a_relative_taxc_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path(), "exit 0");
+        let err = install(&places, &profile(), Path::new("target/release/taxc"), 24).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(!places.plist(&profile()).exists());
+    }
+
+    #[test]
+    fn a_bootstrap_that_fails_while_launchd_lets_go_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("tries");
+        let body = format!(
+            "if [ \"$1\" = bootstrap ]; then echo x >> '{c}'; [ \"$(wc -l < '{c}')\" -ge 2 ] || exit 5; fi\nexit 0",
+            c = count.display()
+        );
+        let places = places(dir.path(), &body);
+        let exe = script(dir.path(), "taxc", "exit 0");
+        install(&places, &profile(), &exe, 24).unwrap();
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn the_log_is_trimmed_whatever_bytes_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l.log");
+        let mut bytes = b"one\n\xff\xfe two\n".to_vec();
+        bytes.extend_from_slice(b"three\nfour");
+        std::fs::write(&log, &bytes).unwrap();
+        trim_log(&log, 2).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"three\nfour");
+        trim_log(&log, 2).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"three\nfour");
+        // A log that cannot be read is an error, not nothing to trim.
+        assert!(trim_log(dir.path(), 2).is_err());
+    }
+
+    mod the_run {
+        use super::super::*;
+        use crate::drive::test_support::{Harness, PROFILE};
+        use crate::gdrv::test_support::FakeGdrv;
+        use crate::root::Root;
+
+        const NOW: i64 = 1_767_225_600;
+
+        fn profile() -> ProfileName {
+            ProfileName::parse(PROFILE).unwrap()
+        }
+
+        #[test]
+        fn a_pull_that_fails_still_lets_the_index_run_and_its_exit_counts() {
+            let h = Harness::new();
+            let g = FakeGdrv::new();
+            let (v, exit) = run(&h.cli(), &profile(), NOW, h.tmp.path(), Ok(g.gdrv.clone()));
+            assert_ne!(v["pull"]["exit"], 0, "{v}");
+            assert!(v["pull"]["error"]["code"].is_string(), "{v}");
+            assert!(v["docs_index"]["exit"].is_i64(), "the index step ran: {v}");
+            assert_eq!(exit, v["pull"]["exit"].as_i64().unwrap() as i32);
+            assert_eq!(v["exit"], exit);
+            assert_eq!(v["log_trim_error"], Value::Null);
+        }
+
+        #[test]
+        fn an_index_that_fails_after_a_good_pull_sets_the_exit() {
+            let h = Harness::new();
+            h.signed_in();
+            let (root, _) = Root::open_or_make(&h.cli(), &profile(), h.tmp.path()).unwrap();
+            root.write(
+                "entities.json",
+                &json!({"schema": "tax-entities/v1", "entities": []}).to_string(),
+            )
+            .unwrap();
+            let g = FakeGdrv::new();
+            let (v, exit) = run(&h.cli(), &profile(), NOW, h.tmp.path(), Ok(g.gdrv.clone()));
+            assert_eq!(v["pull"]["exit"], 0, "{v}");
+            assert_eq!(v["pull"]["captures"], 0);
+            assert_eq!(v["docs_index"]["exit"], 4, "no Tax Docs tree is named: {v}");
+            assert_eq!(exit, 4);
+        }
+
+        #[test]
+        fn a_run_while_another_writer_holds_the_lock_writes_nothing() {
+            let h = Harness::new();
+            h.signed_in();
+            let (root, _) = Root::open_or_make(&h.cli(), &profile(), h.tmp.path()).unwrap();
+            root.write(
+                crate::layout::SETTINGS_FILE,
+                &json!({"tax_docs": crate::gdrv::test_support::ADDRESS}).to_string(),
+            )
+            .unwrap();
+            root.write(
+                "entities.json",
+                &json!({"schema": "tax-entities/v1", "entities": []}).to_string(),
+            )
+            .unwrap();
+            let g = FakeGdrv::new();
+            let _held = crate::pull::pull_lock(h.tmp.path()).unwrap();
+            let (v, exit) = run(&h.cli(), &profile(), NOW, h.tmp.path(), Ok(g.gdrv.clone()));
+            // No entity links a CLI, so the pull has nothing to run and
+            // writes nothing; the index, which would write, is refused.
+            assert_eq!(v["pull"]["captures"], 0, "{v}");
+            assert_eq!(v["pull"]["status_written"], false);
+            assert_eq!(v["docs_index"]["error"]["reason"], "pull_running", "{v}");
+            assert_ne!(exit, 0);
+            assert!(root.read(crate::layout::DOCS_INDEX_FILE).unwrap().is_none());
+        }
+
+        #[test]
+        fn no_gdrv_fails_only_the_index() {
+            let h = Harness::new();
+            let (v, _) = run(
+                &h.cli(),
+                &profile(),
+                NOW,
+                h.tmp.path(),
+                Err(CliError::NotFound("gdrv is not on PATH".into())),
+            );
+            assert_eq!(v["docs_index"]["exit"], 4, "{v}");
+            assert!(v["pull"]["exit"].is_i64());
+        }
     }
 }

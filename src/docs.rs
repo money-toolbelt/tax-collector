@@ -303,12 +303,14 @@ pub type Confirm<'a> = &'a mut dyn FnMut(&str) -> Result<(), CliError>;
 
 /// Rebuild the index: list the Tax Docs tree, attribute each document, and
 /// write `docs-index.json` unless a dry run.
+#[allow(clippy::too_many_arguments)]
 pub fn index(
     cli: &DriveCli,
     gdrv: &Gdrv,
     profile: &ProfileName,
     args: &IndexArgs,
     now: i64,
+    lock_dir: &std::path::Path,
     confirm: Confirm<'_>,
 ) -> Result<Value, CliError> {
     cli.require_configured(profile)?;
@@ -324,7 +326,7 @@ pub fn index(
         );
     }
     let items = gdrv.list_tree(&address)?;
-    let index = build(
+    let mut index = build(
         &items,
         &address.folder,
         now,
@@ -357,6 +359,28 @@ pub fn index(
         "Write the docs index of {} document(s) to the data root `{}`?",
         index["count"], root.folder.name
     ))?;
+    // Written under the lock every writer of the data root holds (a pull,
+    // or another index), taken after the prompt so a person's thinking time
+    // holds up no scheduled run. The entities are read again under it.
+    let _running = crate::pull::pull_lock(lock_dir)?;
+    let now_attribution = Attribution::read(&root)?;
+    if now_attribution.md5 != attribution.md5 {
+        if let Some(error) = &now_attribution.error {
+            return Err(
+                CliError::Other(format!("{error}; nothing was written")).with_remedy(format!(
+                    "put {} right in Drive",
+                    tax_core::store::ENTITIES_FILE
+                )),
+            );
+        }
+        index = build(
+            &items,
+            &address.folder,
+            now,
+            max_age_hours(settings.as_ref()),
+            &now_attribution,
+        );
+    }
     let text = serde_json::to_string_pretty(&index)
         .map_err(|e| CliError::Other(format!("serializing: {e}")))?;
     root.write(layout::DOCS_INDEX_FILE, &(text + "\n"))?;
@@ -618,9 +642,15 @@ mod tests {
                 dry_run,
                 force: true,
             };
-            index(&h.cli(), &g.gdrv, &profile(), &args, NOW, &mut |_: &str| {
-                Ok(())
-            })
+            index(
+                &h.cli(),
+                &g.gdrv,
+                &profile(),
+                &args,
+                NOW,
+                h.tmp.path(),
+                &mut |_: &str| Ok(()),
+            )
         }
 
         #[test]
@@ -678,14 +708,69 @@ mod tests {
                 dry_run: false,
                 force: false,
             };
-            let err = index(&h.cli(), &g.gdrv, &profile(), &args, NOW, &mut |_: &str| {
-                Err(CliError::Other("declined".into()))
-            })
+            let err = index(
+                &h.cli(),
+                &g.gdrv,
+                &profile(),
+                &args,
+                NOW,
+                h.tmp.path(),
+                &mut |_: &str| Err(CliError::Other("declined".into())),
+            )
             .unwrap_err();
             assert!(err.to_string().contains("declined"), "{err}");
             assert_eq!(
                 status(&h.cli(), &profile(), NOW).unwrap_err().exit_code(),
                 4
+            );
+        }
+
+        #[test]
+        fn an_index_is_not_written_while_a_pull_runs() {
+            let (h, g) = setup(Some(json!({"tax_docs": ADDRESS})));
+            let held = crate::pull::pull_lock(h.tmp.path()).unwrap();
+            let err = run(&h, &g, false).unwrap_err();
+            assert_eq!(err.reason(), Some(crate::pull::PULL_RUNNING));
+            assert_eq!(
+                status(&h.cli(), &profile(), NOW).unwrap_err().exit_code(),
+                4,
+                "nothing was written"
+            );
+            run(&h, &g, true).expect("a dry run takes no lock");
+            drop(held);
+            run(&h, &g, false).unwrap();
+        }
+
+        #[test]
+        fn the_lock_is_taken_after_the_prompt_and_the_entities_read_again() {
+            let (h, g) = setup(Some(json!({"tax_docs": ADDRESS})));
+            let args = IndexArgs {
+                profile: Some(PROFILE.into()),
+                dry_run: false,
+                force: false,
+            };
+            let lock_dir = h.tmp.path().to_path_buf();
+            let cli = h.cli();
+            // While the prompt waits, nothing is locked, and the entities
+            // change.
+            let mut ask = |_: &str| {
+                let probe = crate::pull::pull_lock(&lock_dir);
+                assert!(probe.is_ok(), "the prompt held the lock");
+                drop(probe);
+                let root = Root::open(&cli, &profile()).unwrap();
+                root.write(
+                    "entities.json",
+                    &json!({"schema": "tax-entities/v1", "entities": []}).to_string(),
+                )
+                .unwrap();
+                Ok(())
+            };
+            index(&cli, &g.gdrv, &profile(), &args, NOW, &lock_dir, &mut ask).unwrap();
+            let fresh = status(&h.cli(), &profile(), NOW).unwrap();
+            assert_eq!(
+                fresh["stale_reason"],
+                Value::Null,
+                "the index is attributed with the entities as written"
             );
         }
 

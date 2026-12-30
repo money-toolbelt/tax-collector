@@ -7,13 +7,15 @@
 //! | `data-root` | exactly one folder carries the mark |
 //! | `settings` | `collector.json` reads and names Tax Docs |
 //! | `docs-index` | `docs-index.json` is there and not stale, by any `stale_reason` |
-//! | `entities` | `entities.json` reads (only when it does not) |
 //! | `last-pull` | `collector-status.json`: when, and what failed |
+//! | `entities` | `entities.json` reads (only when it does not) |
 //! | `gdrv` | on `PATH`, and its version |
-//! | `provider:<cli>` | each CLI the entities link: on `PATH`, and its version |
+//! | `provider:<cli>` | each CLI the entities link: on `PATH`, and its version. A name that is not a bare file name fails as `provider:"<name>"`, unrun |
 //! | `schedule` | the LaunchAgent is installed, its taxc is there, it is loaded, and its last exit |
 //!
-//! A check that cannot read Drive fails on its own; the others still run.
+//! Each check's `remedy` is a command to run, or null; what to do by hand is
+//! in its `detail`. A check that cannot read Drive fails on its own; the
+//! others still run.
 //! Only `data-root` and the checks after it read Drive (one sign-in read,
 //! which may raise taxc's Keychain dialog once). A CLI's version is read
 //! with `--version`, which reads no Keychain.
@@ -102,8 +104,8 @@ fn cli_check(checks: &mut Checks, name: &str, cli: &str, env: &Env<'_>, install:
         None => checks.add(
             name,
             Level::Fail,
-            format!("`{cli}` is not on PATH"),
-            Some(install.into()),
+            format!("`{cli}` is not on PATH; {install}"),
+            None,
         ),
         Some(bin) => match version(&bin) {
             Ok(v) => checks.add(name, Level::Ok, v, None),
@@ -111,23 +113,25 @@ fn cli_check(checks: &mut Checks, name: &str, cli: &str, env: &Env<'_>, install:
                 name,
                 Level::Warn,
                 format!("`{cli}` is installed, but {e}"),
-                Some(format!("run `{cli} --version` by hand")),
+                Some(format!("{cli} --version")),
             ),
         },
     }
 }
 
 /// A Drive failure on one check: that check fails, and the rest still run.
-fn drive_failed(checks: &mut Checks, name: &str, e: &CliError) {
+/// What the error advises goes in the detail; the remedy is running doctor
+/// again once Drive answers.
+fn drive_failed(checks: &mut Checks, name: &str, e: &CliError, profile: &ProfileName) {
+    let mut detail = e.to_string();
+    if let Some(advice) = e.remedy() {
+        detail.push_str(&format!(" ({advice})"));
+    }
     checks.add(
         name,
         Level::Fail,
-        e.to_string(),
-        Some(
-            e.remedy()
-                .map(str::to_string)
-                .unwrap_or_else(|| "run `taxc doctor` again; Drive may be down".into()),
-        ),
+        detail,
+        Some(format!("taxc doctor --profile {profile}")),
     );
 }
 
@@ -155,11 +159,15 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
             true
         }
         Err(e) => {
+            let mut detail = e.to_string();
+            if let Some(advice) = e.remedy() {
+                detail.push_str(&format!(" ({advice})"));
+            }
             checks.add(
                 "sign-in",
                 Level::Fail,
-                e.to_string(),
-                e.remedy().map(str::to_string),
+                detail,
+                Some(format!("taxc drive login --profile {profile}")),
             );
             false
         }
@@ -181,15 +189,16 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
                 checks.add(
                     "data-root",
                     Level::Fail,
-                    "no folder is marked as the tax data root",
-                    Some(format!(
-                        "`taxc migrate --profile {profile} --from <gdrv address>`"
-                    )),
+                    format!(
+                        "no folder is marked as the tax data root; \
+                         `taxc migrate --profile {profile} --from <gdrv address>` makes one"
+                    ),
+                    None,
                 );
                 None
             }
             Err(e) => {
-                drive_failed(&mut checks, "data-root", &e);
+                drive_failed(&mut checks, "data-root", &e, profile);
                 None
             }
         }
@@ -211,10 +220,13 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
     for cli in &linked {
         if !bare_name(cli) {
             checks.add(
-                "provider",
+                &format!("provider:{cli:?}"),
                 Level::Fail,
-                format!("an entity links {cli:?}, which is not a CLI's name; it was not run"),
-                Some("put the entity's `source_cli` right in entities.json".into()),
+                format!(
+                    "an entity links {cli:?}, which is not a CLI's name, so it was not run; \
+                     put the entity's `source_cli` right in entities.json"
+                ),
+                None,
             );
             continue;
         }
@@ -223,7 +235,7 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
             &format!("provider:{cli}"),
             cli,
             env,
-            &format!("install `{cli}`; the entities link it"),
+            "install it: the entities link it",
         );
     }
 
@@ -240,7 +252,8 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
 }
 
 fn schedule_check(checks: &mut Checks, places: &schedule::Places, profile: &ProfileName) {
-    let install = format!("`taxc schedule install --profile {profile}`");
+    let install = format!("taxc schedule install --profile {profile}");
+    let status = format!("taxc schedule status --profile {profile}");
     let sched = match schedule::status(places, profile) {
         Ok(v) => v,
         Err(e) => {
@@ -252,8 +265,8 @@ fn schedule_check(checks: &mut Checks, places: &schedule::Places, profile: &Prof
         checks.add(
             "schedule",
             Level::Fail,
-            format!("launchd could not be asked: {e}"),
-            Some("run `taxc schedule status` from the owner's own session".into()),
+            format!("launchd could not be asked: {e}; run it from the owner's own session"),
+            Some(status),
         );
     } else if sched["installed"] != true {
         checks.add("schedule", Level::Warn, "no scheduled run", Some(install));
@@ -262,17 +275,17 @@ fn schedule_check(checks: &mut Checks, places: &schedule::Places, profile: &Prof
             "schedule",
             Level::Fail,
             format!(
-                "the taxc it runs is gone: {}",
+                "the taxc it runs is gone: {}; install it again with the taxc now installed",
                 sched["program"].as_str().unwrap_or("?")
             ),
-            Some(format!("{install} with the taxc now installed")),
+            Some(install),
         );
     } else if sched["loaded"] != true {
         checks.add(
             "schedule",
             Level::Fail,
-            "installed but not loaded",
-            Some(format!("{install} loads it again")),
+            "installed but not loaded; installing again loads it",
+            Some(install),
         );
     } else {
         let every = &sched["every_hours"];
@@ -280,11 +293,11 @@ fn schedule_check(checks: &mut Checks, places: &schedule::Places, profile: &Prof
             Some(code) if code != 0 => checks.add(
                 "schedule",
                 Level::Warn,
-                format!("every {every} h; the last run exited {code}"),
-                Some(format!(
-                    "its summary: {}",
+                format!(
+                    "every {every} h; the last run exited {code}; its summary is in {}",
                     sched["log"].as_str().unwrap_or("?")
-                )),
+                ),
+                Some(status),
             ),
             _ => checks.add("schedule", Level::Ok, format!("every {every} h"), None),
         }
@@ -305,7 +318,7 @@ fn root_checks(
     };
 
     match read(layout::SETTINGS_FILE) {
-        Err(e) => drive_failed(checks, "settings", &e),
+        Err(e) => drive_failed(checks, "settings", &e, profile),
         Ok(Some(Ok(s))) if s["tax_docs"].is_string() => checks.add(
             "settings",
             Level::Ok,
@@ -316,28 +329,34 @@ fn root_checks(
             "settings",
             Level::Warn,
             format!(
-                "{} names no Tax Docs tree (`tax_docs`)",
+                "{} names no Tax Docs tree; add `\"tax_docs\": \"gdrive:<profile>/<folder id>\"`",
                 layout::SETTINGS_FILE
             ),
-            Some("add `\"tax_docs\": \"gdrive:<profile>/<folder id>\"`".into()),
+            None,
         ),
         Ok(Some(Err(e))) => checks.add(
             "settings",
             Level::Fail,
-            format!("{} is not JSON: {e}", layout::SETTINGS_FILE),
-            Some("put it right in Drive".into()),
+            format!(
+                "{} is not JSON: {e}; put it right in Drive",
+                layout::SETTINGS_FILE
+            ),
+            None,
         ),
         Ok(None) => checks.add(
             "settings",
             Level::Warn,
-            format!("no {}", layout::SETTINGS_FILE),
-            Some(format!("`taxc migrate --profile {profile}` writes it")),
+            format!(
+                "no {}; `taxc migrate --profile {profile} --from <gdrv address>` writes it",
+                layout::SETTINGS_FILE
+            ),
+            None,
         ),
     }
 
     let attribution = docs::Attribution::read(root);
     match read(layout::DOCS_INDEX_FILE) {
-        Err(e) => drive_failed(checks, "docs-index", &e),
+        Err(e) => drive_failed(checks, "docs-index", &e, profile),
         Ok(Some(Ok(index))) => {
             // Without the entities to compare, only the index's own age counts.
             let md5 = match &attribution {
@@ -369,7 +388,7 @@ fn root_checks(
                         "attribution_failed" => "made while entities.json did not read".into(),
                         _ => "it records nothing of its attribution".into(),
                     },
-                    Some(format!("`taxc docs index --profile {profile}`")),
+                    Some(format!("taxc docs index --profile {profile}")),
                 ),
             }
         }
@@ -377,20 +396,18 @@ fn root_checks(
             "docs-index",
             Level::Fail,
             format!("{} is not JSON: {e}", layout::DOCS_INDEX_FILE),
-            Some(format!(
-                "`taxc docs index --profile {profile}` writes it again"
-            )),
+            Some(format!("taxc docs index --profile {profile}")),
         ),
         Ok(None) => checks.add(
             "docs-index",
             Level::Warn,
             "no docs index",
-            Some(format!("`taxc docs index --profile {profile}`")),
+            Some(format!("taxc docs index --profile {profile}")),
         ),
     }
 
     match read(layout::STATUS_FILE) {
-        Err(e) => drive_failed(checks, "last-pull", &e),
+        Err(e) => drive_failed(checks, "last-pull", &e, profile),
         Ok(Some(Ok(status))) => {
             let at = status["pulled_at"].as_str().unwrap_or_default();
             let age_hours = docs::parse_rfc3339(at).map(|t| (now - t) / 3600);
@@ -419,18 +436,17 @@ fn root_checks(
                 detail.push_str(&format!(", more than {PULL_STALE_HOURS} hours ago"));
             }
             if !failed.is_empty() {
-                detail.push_str(&format!("; not captured: {}", failed.join(", ")));
+                detail.push_str(&format!(
+                    "; not captured: {} (the notes in {} say why)",
+                    failed.join(", "),
+                    layout::STATUS_FILE
+                ));
             }
             checks.add(
                 "last-pull",
                 level,
                 detail,
-                (level == Level::Warn).then(|| {
-                    format!(
-                        "see the notes in {}; then `taxc pull --profile {profile}`",
-                        layout::STATUS_FILE
-                    )
-                }),
+                (level == Level::Warn).then(|| format!("taxc pull --profile {profile}")),
             );
         }
         Ok(Some(Err(e))) => checks.add(
@@ -443,19 +459,19 @@ fn root_checks(
             "last-pull",
             Level::Warn,
             "no pull yet",
-            Some(format!("`taxc pull --profile {profile}`")),
+            Some(format!("taxc pull --profile {profile}")),
         ),
     }
 
     match attribution {
-        Err(e) => drive_failed(checks, "entities", &e),
+        Err(e) => drive_failed(checks, "entities", &e, profile),
         Ok(a) => {
             if let Some(error) = &a.error {
                 checks.add(
                     "entities",
                     Level::Fail,
-                    error.clone(),
-                    Some("put entities.json right in Drive".into()),
+                    format!("{error}; put entities.json right in Drive"),
+                    None,
                 );
             }
             for e in &a.entities {
@@ -515,9 +531,23 @@ mod tests {
             agents: bins.path().join("agents"),
             state: bins.path().join("state"),
             launchctl: script(bins.path(), "launchctl", launchctl),
+            retry_wait: std::time::Duration::ZERO,
         };
         script(bins.path(), "gdrv", "echo 'gdrv 0.5.0'");
         Mac { bins, places }
+    }
+
+    /// Each remedy is a command to run, or null.
+    fn assert_commands(v: &Value) {
+        for c in v["checks"].as_array().unwrap() {
+            if let Some(r) = c["remedy"].as_str() {
+                assert!(
+                    (r.starts_with("taxc ") || r.ends_with(" --version"))
+                        && !r.contains(['`', '<', '>']),
+                    "{c}"
+                );
+            }
+        }
     }
 
     fn doctor(h: &Harness, m: &Mac, now: i64) -> Value {
@@ -526,7 +556,9 @@ mod tests {
             bin_dir: Some(m.bins.path()),
             places: &m.places,
         };
-        run(&h.cli(), &profile(), &env).unwrap()
+        let v = run(&h.cli(), &profile(), &env).unwrap();
+        assert_commands(&v);
+        v
     }
 
     #[test]
@@ -538,7 +570,7 @@ mod tests {
         assert_eq!(v["status"], "fail");
         assert_eq!(check(&v, "sign-in")["status"], "ok");
         assert_eq!(check(&v, "data-root")["status"], "fail");
-        assert!(check(&v, "data-root")["remedy"]
+        assert!(check(&v, "data-root")["detail"]
             .as_str()
             .unwrap()
             .contains("taxc migrate"));
@@ -728,7 +760,11 @@ mod tests {
         if !had {
             std::fs::remove_file(&outside).unwrap();
         }
-        assert_eq!(check(&v, "provider")["status"], "fail", "{v}");
+        assert_eq!(
+            check(&v, "provider:\"../outside\"")["status"],
+            "fail",
+            "{v}"
+        );
         assert!(!marker.exists(), "it ran");
         assert!(bare_name("rhd") && bare_name("drive-cli_2.x"));
         for bad in ["", "../x", "/bin/sh", ".hidden", "a/b", "a b", "-x"] {

@@ -147,7 +147,10 @@ md5 and link, the entities that claim it (`entities`, by tax-engine's own
 rule, the one its checklist uses) and the forms its filename carries for
 them (`forms`). It asks before writing; without a terminal it needs
 `--force`. `--dry-run` writes nothing. An `entities.json` that does not
-read stops it before the tree is listed.
+read stops it before the tree is listed. It writes under the pull's lock,
+taken after the prompt (so a person's thinking time holds up no scheduled
+run), and reads the entities again under it. While a pull or another index
+runs on the Mac it is refused (`pull_running`); a dry run takes no lock.
 
 The index records `generated_at`, `stale_after`
 (`docs_index.max_age_hours` in `collector.json`, 7 days by default) and
@@ -225,8 +228,9 @@ the exit; the `{"error": …}` document is only for a pull that did not run
 in the same pull after it asked for a person: each run of a CLI waiting on
 the Keychain raises another dialog. A pull that writes asks first; without a
 terminal it needs `--force`, settled before anything is read, so a pull that
-would have nothing to write is exit 6 without it too. One pull runs at a
-time on a Mac: a second is refused (`pull_running`), not queued. Each
+would have nothing to write is exit 6 without it too. One pull or docs
+index runs at a time on a Mac: another is refused (`pull_running`), not
+queued. Each
 capture is written as soon as it is read.
 
 ## Schedule
@@ -242,27 +246,32 @@ taxc schedule run --profile <NAME>        # what the agent runs, by hand
 `~/Library/LaunchAgents` and loads it in the owner's own session
 (`launchctl bootstrap gui/<uid>`), never as root. It runs
 `taxc --json schedule run --profile <NAME> --force`: a pull, then the docs
-index, one after the other, so the index never races the pull. A step that
-fails is reported and the next still runs. The run's exit is the pull's,
+index, one after the other. Both hold the pull's lock, so neither runs
+while a pull or index started by hand does. A step that fails is reported
+and the next still runs. The run's exit is the pull's,
 or the index's when the pull's is 0.
 
 The agent runs every `--every-hours` (1 to 168, 24 by default; anything
 else is exit 2 before anything asks). It runs with the `PATH` and, when
 set, the `XDG_CONFIG_HOME` of the shell that installed it, so it finds the
 provider CLIs, gdrv and their config; install again after changing either.
-It does not run at load. It names taxc by the path it was installed from
-(not the file a symlink points to), so an upgrade in place keeps it
-working; `status` and `doctor` say when that file is gone.
+It does not run at load. It names taxc by the absolute path it was
+installed from (not the file a symlink points to), so an upgrade in place
+keeps it working; `status` and `doctor` say when that file is gone.
 
 Each run appends a summary (`tax-schedule-run/v1`) to
 `~/.local/state/taxc/schedule-<NAME>.log`: each step's exit, the pull's
 counts, and the index's count. It never holds the captures' rows; those
 are in the data root's `collector-status.json`. The directory is 0700 and
-the log 0600, and each run keeps the log to its last 2000 lines.
+the log 0600, and each run keeps the log to its last 2000 lines, whatever
+bytes they hold. A log that could not be trimmed is named in the summary's
+`log_trim_error`.
 
-Installing again replaces the agent; if the new one does not load, the one
-it replaced is put back and loaded again, and the error says what is
-loaded. `install`, `uninstall` and `run` ask first, and without a terminal
+Installing again replaces the agent, and stops a scheduled run in
+progress (the prompt says so). A load that fails is tried three times, two
+seconds apart, while launchd lets go of the old agent. If the new one still
+does not load, the one it replaced is put back and loaded again, and the
+error says what is loaded. `install`, `uninstall` and `run` ask first, and without a terminal
 need `--force`. `status` (`tax-schedule/v1`, the same keys from `install`
 and `uninstall`, where `removed` is set) reads the plist and `launchctl
 print`: installed, loaded, the taxc it runs and whether it is there, the
@@ -285,7 +294,8 @@ taxc doctor --profile <NAME>
 Checks what a scheduled run needs, in order, and says what to do about each
 (`tax-doctor/v1`). It changes nothing. Exit 1 when a check fails, 0 when
 each is `ok` or `warn`. A check that cannot read Drive fails on its own,
-and the others still run.
+and the others still run. Each check's `remedy` is a command to run, or
+`null`; what to do by hand is in its `detail`.
 
 | Check | Looks at |
 |---|---|
@@ -293,10 +303,10 @@ and the others still run.
 | `data-root` | exactly one folder carries the mark |
 | `settings` | `collector.json` reads and names Tax Docs |
 | `docs-index` | `docs-index.json` is there and not stale, by any `stale_reason` |
-| `entities` | `entities.json` reads (only when it does not) |
 | `last-pull` | `collector-status.json`: when, and which captures did not come in |
+| `entities` | `entities.json` reads (only when it does not) |
 | `gdrv` | on `PATH`, and its `--version` |
-| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version`. A name that is not a bare file name is never run (`provider` fails) |
+| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version`. A name that is not a bare file name is never run: it fails as `provider:"<name>"` |
 | `schedule` | the LaunchAgent is installed, the taxc it runs is there, launchd could be asked, it is loaded, and its last exit |
 
 The `data-root` check and those after it read Drive, which may raise taxc's
