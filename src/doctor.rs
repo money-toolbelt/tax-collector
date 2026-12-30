@@ -124,10 +124,8 @@ fn cli_check(checks: &mut Checks, name: &str, cli: &str, env: &Env<'_>, install:
 /// What the error advises goes in the detail; the remedy is running doctor
 /// again once Drive answers.
 fn drive_failed(checks: &mut Checks, name: &str, e: &CliError, profile: &ProfileName) {
-    let mut detail = e.to_string();
-    if let Some(advice) = e.remedy() {
-        detail.push_str(&format!(" ({advice})"));
-    }
+    // A `CliError` with a remedy already ends with it (`<message> — <remedy>`).
+    let detail = e.to_string();
     checks.add(
         name,
         Level::Fail,
@@ -161,10 +159,7 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
             true
         }
         Err(e) => {
-            let mut detail = e.to_string();
-            if let Some(advice) = e.remedy() {
-                detail.push_str(&format!(" ({advice})"));
-            }
+            let detail = e.to_string();
             checks.add(
                 "sign-in",
                 Level::Fail,
@@ -764,6 +759,15 @@ mod tests {
         assert_eq!(check(&v, "docs-index")["status"], "warn");
         assert_eq!(check(&v, "gdrv")["status"], "ok");
         assert_eq!(check(&v, "schedule")["status"], "warn");
+    }
+
+    #[test]
+    fn a_failed_checks_remedy_shows_once() {
+        let mut checks = Checks(Vec::new());
+        let e = CliError::Other("it failed".into()).with_remedy("run x");
+        drive_failed(&mut checks, "settings", &e, &profile());
+        let detail = &checks.0[0].2;
+        assert_eq!(detail.matches("run x").count(), 1, "{detail}");
     }
 
     #[test]

@@ -41,6 +41,7 @@ fn every_command_renders_its_help() {
     for args in [
         vec!["--help"],
         vec!["info", "--help"],
+        vec!["auth", "key", "--help"],
         vec!["drive", "--help"],
         vec!["drive", "login", "--help"],
         vec!["drive", "status", "--help"],

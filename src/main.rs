@@ -9,6 +9,7 @@
 //! confirmation needed.
 
 use clap::{Parser, Subcommand};
+use pk_cli_auth::vault::Vault;
 use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use pk_cli_drive::google::DriveArgs;
@@ -31,7 +32,7 @@ const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
 
 /// The commands this build has, for `info`.
 const CAPABILITIES: &[&str] = &[
-    "drive", "migrate", "root", "pull", "docs", "schedule", "doctor",
+    "auth", "drive", "migrate", "root", "pull", "docs", "schedule", "doctor",
 ];
 
 /// The Mac collector for a Drive-backed tax workspace.
@@ -52,7 +53,19 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum AuthCommand {
+    /// Read the vault's key from the Keychain once and say what macOS did
+    /// (auth-key/v1). The first command to run after installing or
+    /// rebuilding taxc: answer its dialog with Always Allow, and the
+    /// schedule's runs read the key without asking.
+    Key(pk_cli_auth::KeyArgs),
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
+    /// The Keychain key that seals taxc's vault.
+    #[command(subcommand)]
+    Auth(AuthCommand),
     /// taxc's own Google Drive sign-in, with the `drive.file` scope only:
     /// `client import --stdin`, `login`, `status`, `logout`, `profiles`.
     /// Every one that acts on an account needs `--profile <NAME>`.
@@ -110,6 +123,15 @@ fn info() -> CliInfo {
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     match &cli.command {
+        Command::Auth(AuthCommand::Key(args)) => {
+            let code = Vault::for_binary(BIN)?
+                .check_key(args)?
+                .emit(cli.common.json);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::Drive(args) => drive::cli()?.run(
             &args.command,
             args.profile.as_deref(),
