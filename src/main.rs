@@ -10,17 +10,23 @@
 
 use clap::{Parser, Subcommand};
 use pk_cli_core::info::{AuthInfo, CliInfo};
-use pk_cli_core::{output, CliError, CommonArgs};
+use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use pk_cli_drive::google::DriveArgs;
 
+mod docs;
 mod drive;
+mod gdrv;
+mod layout;
+mod migrate;
+mod process;
+mod root;
 
 use drive::BIN;
 
 const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
 
 /// The commands this build has, for `info`.
-const CAPABILITIES: &[&str] = &["drive"];
+const CAPABILITIES: &[&str] = &["drive", "migrate", "root"];
 
 /// The Mac collector for a Drive-backed tax workspace.
 #[derive(Parser, Debug)]
@@ -45,6 +51,17 @@ enum Command {
     /// `client import --stdin`, `login`, `status`, `logout`, `profiles`.
     /// Every one that acts on an account needs `--profile <NAME>`.
     Drive(DriveArgs),
+    /// Copy the predecessor's JSON state, read through gdrv, into a data root
+    /// taxc makes in the owner's Drive, and index its documents (linked, not
+    /// copied). Reads the predecessor's tree only. Safe to run again.
+    Migrate(migrate::MigrateArgs),
+    /// The tax data root this Drive profile sees: its id, name and files
+    /// (tax-data-root/v1). Exit 4 when there is none yet.
+    Root {
+        /// taxc's Drive profile.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
     /// Machine-readable capability discovery (cli-info/v1).
     Info,
 }
@@ -72,6 +89,31 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             cli.common.json,
             cli.common.interactive(),
         ),
+        Command::Migrate(args) => {
+            let drive = drive::cli()?;
+            let (profile, from) = migrate::check(&drive, args)?;
+            if !args.dry_run {
+                confirm::gate(
+                    &cli.common,
+                    args.force,
+                    &format!(
+                        "Copy the state in {from} into the tax data root of Drive profile \
+                         `{profile}`?"
+                    ),
+                )?;
+            }
+            let gdrv = gdrv::Gdrv::locate()?;
+            let v = migrate::run(&drive, &gdrv, &profile, &from, args, now())?;
+            output::emit(cli.common.json, migrate::SCHEMA, v, migrate::render);
+            Ok(())
+        }
+        Command::Root { profile } => {
+            let drive = drive::cli()?;
+            let profile = drive.profile(profile.as_deref())?;
+            let v = root::show(&drive, &profile)?;
+            output::emit(cli.common.json, root::SCHEMA, v, root::render);
+            Ok(())
+        }
         Command::Info => {
             // `info` is always JSON: it is for machines.
             let v = serde_json::to_value(info())
@@ -80,6 +122,14 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+/// Now, in Unix seconds.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn main() {

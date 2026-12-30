@@ -45,6 +45,58 @@ Keychain once: answer **Always Allow**. A run with no terminal waits 60 seconds
 for that dialog (`TAXC_KEYCHAIN_WAIT`), then exits 3 with reason
 `key_not_read`. Do not run it again at once: every run raises another dialog.
 
+## The data root
+
+The data root is the one Drive folder holding a household's tax state. taxc
+makes it, marked with the public property `taxWorkspace=root`, and finds it by
+that mark wherever the owner moves it and whatever they call it, as the
+portal does
+([data-root.md](https://github.com/money-toolbelt/tax-portal/blob/main/docs/data-root.md)).
+Two marked folders are refused, never picked between.
+
+```sh
+taxc root --profile <NAME>          # its id, name and files (tax-data-root/v1)
+```
+
+| File | What it is |
+|---|---|
+| `entities.json`, `facts.json`, `estimates/`, `positions/`, `trades/`, … | The predecessor's state, as tax-engine reads it |
+| `collector.json` (`tax-collector-settings/v1`) | The owner's settings: where Tax Docs is (`tax_docs`, a gdrv address) and how old the docs index may get (`docs_index.max_age_hours`) |
+| `docs-index.json` (`tax-docs-index/v1`) | Each document of Tax Docs with its Drive id and link, `generated_at`, and `stale_after` |
+| `migration.json` (`tax-migration/v1`) | The last migration's counts |
+
+## Migration
+
+```sh
+taxc migrate --profile <NAME> --from gdrive:<gdrv profile>/<folder id> --dry-run
+taxc migrate --profile <NAME> --from gdrive:<gdrv profile>/<folder id>
+```
+
+`--from` is the predecessor's data root as gdrv addresses it. taxc's own
+`drive.file` sign-in cannot see that folder, so taxc reads it through gdrv, the
+family Drive CLI, with gdrv's own sign-in. It runs only gdrv's read commands
+(`ls`, `cat`), so the predecessor's tree is never changed.
+
+- **State** is copied: every `.json` and `.md` outside the year folders and
+  `inbox/`, each year's `notes.md`, and the estimate records under
+  `exports/estimates/`.
+- **Documents** are not copied: everything else in the year folders and
+  `inbox/`, and Google's own documents. The docs index lists each one, with
+  its link, and the portal opens it in Drive.
+- **Skipped**: the predecessor's `README.md` marker, its other `exports/`
+  reports, and any path that two items share.
+
+It can run again at any time. A file whose md5 matches is `unchanged`, and
+its bytes are not read. A file the data root holds with other bytes is
+`differs` and left alone unless `--update` is given. `--dry-run` writes
+nothing. Run after a migration, it is the file-by-file check that the two
+trees match. Without a terminal, a migration that writes needs `--force`
+(exit 6 otherwise).
+
+A gdrv failure keeps gdrv's exit code. Exit 3 is gdrv's sign-in or its
+Keychain dialog: answer the dialog, and do not run the migration again at
+once.
+
 ## Output and exit codes
 
 Every command prints one JSON document with `--json`, tagged
