@@ -52,6 +52,11 @@ fn every_command_renders_its_help() {
         vec!["pull", "--help"],
         vec!["docs", "index", "--help"],
         vec!["docs", "status", "--help"],
+        vec!["schedule", "install", "--help"],
+        vec!["schedule", "uninstall", "--help"],
+        vec!["schedule", "status", "--help"],
+        vec!["schedule", "run", "--help"],
+        vec!["doctor", "--help"],
     ] {
         let (mut cmd, _home) = taxc();
         cmd.args(&args).assert().success();
@@ -93,6 +98,10 @@ fn a_drive_command_without_a_profile_is_a_usage_error() {
         vec!["--json", "pull", "--dry-run"],
         vec!["--json", "docs", "index", "--dry-run"],
         vec!["--json", "docs", "status"],
+        vec!["--json", "schedule", "status"],
+        vec!["--json", "schedule", "install", "--force"],
+        vec!["--json", "schedule", "run", "--force"],
+        vec!["--json", "doctor"],
     ] {
         let (mut cmd, _home) = taxc();
         let out = cmd.args(&args).write_stdin("").assert().code(2);
@@ -155,5 +164,22 @@ fn migrate_checks_its_source_and_profile_before_anything_runs() {
             let message = v["error"]["message"].as_str().unwrap_or_default();
             assert!(message.contains("not a gdrv folder address"), "{message}");
         }
+    }
+}
+
+#[test]
+fn an_interval_out_of_range_is_a_usage_error_before_anything_asks() {
+    for hours in ["0", "169"] {
+        let (mut cmd, _home) = taxc();
+        cmd.args([
+            "schedule",
+            "install",
+            "--profile",
+            "household",
+            "--every-hours",
+            hours,
+        ])
+        .assert()
+        .code(2);
     }
 }

@@ -14,6 +14,7 @@ use pk_cli_core::{confirm, output, CliError, CommonArgs};
 use pk_cli_drive::google::DriveArgs;
 
 mod docs;
+mod doctor;
 mod drive;
 mod gdrv;
 mod layout;
@@ -22,13 +23,16 @@ mod process;
 mod provider;
 mod pull;
 mod root;
+mod schedule;
 
 use drive::BIN;
 
 const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
 
 /// The commands this build has, for `info`.
-const CAPABILITIES: &[&str] = &["drive", "migrate", "root", "pull", "docs"];
+const CAPABILITIES: &[&str] = &[
+    "drive", "migrate", "root", "pull", "docs", "schedule", "doctor",
+];
 
 /// The Mac collector for a Drive-backed tax workspace.
 #[derive(Parser, Debug)]
@@ -66,6 +70,18 @@ enum Command {
     /// entities that claim it and when the index goes stale.
     #[command(subcommand)]
     Docs(docs::DocsCommand),
+    /// The LaunchAgent that runs `taxc pull` and then `taxc docs index` on a
+    /// schedule.
+    #[command(subcommand)]
+    Schedule(schedule::ScheduleCommand),
+    /// Check what a scheduled pull needs: the sign-in, the data root, the
+    /// docs index, the last pull, gdrv, the provider CLIs and the schedule.
+    /// Exit 1 when a check fails; it changes nothing.
+    Doctor {
+        /// taxc's Drive profile.
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
     /// The tax data root this Drive profile sees: its id, name and files
     /// (tax-data-root/v1). Exit 4 when there is none yet.
     Root {
@@ -173,6 +189,90 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let profile = drive.profile(profile.as_deref())?;
             let v = docs::status(&drive, &profile, now())?;
             output::emit(cli.common.json, docs::STATUS_SCHEMA, v, docs::render_status);
+            Ok(())
+        }
+        Command::Schedule(command) => {
+            let drive = drive::cli()?;
+            let places = schedule::Places::here()?;
+            let v = match command {
+                schedule::ScheduleCommand::Install(args) => {
+                    let profile = drive.profile(args.common.profile.as_deref())?;
+                    confirm::require_confirmable(
+                        args.common.force,
+                        cli.common.interactive(),
+                        "installing a LaunchAgent",
+                    )?;
+                    confirm::confirm(
+                        args.common.force,
+                        &format!(
+                            "Install a LaunchAgent that runs `{}` (a pull, then the docs \
+                             index) every {} h?",
+                            schedule::command(&profile),
+                            args.every_hours
+                        ),
+                    )?;
+                    // The path taxc was run by, not the file a symlink names, so
+                    // an upgrade behind the same path keeps the agent working.
+                    let exe = std::env::current_exe()
+                        .map_err(|e| CliError::Other(format!("finding taxc's own path: {e}")))?;
+                    schedule::install(&places, &profile, &exe, args.every_hours)?
+                }
+                schedule::ScheduleCommand::Uninstall(args) => {
+                    let profile = drive.profile(args.profile.as_deref())?;
+                    confirm::gate(
+                        &cli.common,
+                        args.force,
+                        &format!("Remove the scheduled run for `{profile}`?"),
+                    )?;
+                    schedule::uninstall(&places, &profile)?
+                }
+                schedule::ScheduleCommand::Status(args) => {
+                    let profile = drive.profile(args.profile.as_deref())?;
+                    schedule::status(&places, &profile)?
+                }
+                schedule::ScheduleCommand::Run(args) => {
+                    let profile = drive.profile(args.profile.as_deref())?;
+                    confirm::require_confirmable(
+                        args.force,
+                        cli.common.interactive(),
+                        "a scheduled run writes to the data root",
+                    )?;
+                    confirm::confirm(
+                        args.force,
+                        &format!("Pull and rebuild the docs index for `{profile}`?"),
+                    )?;
+                    let _ = schedule::trim_log(&places.log(&profile), schedule::LOG_KEEP_LINES);
+                    let (v, exit) = schedule::run(&drive, &profile, now());
+                    output::emit(
+                        cli.common.json,
+                        schedule::RUN_SCHEMA,
+                        v,
+                        schedule::render_run,
+                    );
+                    if exit != 0 {
+                        std::process::exit(exit);
+                    }
+                    return Ok(());
+                }
+            };
+            output::emit(cli.common.json, schedule::SCHEMA, v, schedule::render);
+            Ok(())
+        }
+        Command::Doctor { profile } => {
+            let drive = drive::cli()?;
+            let profile = drive.profile(profile.as_deref())?;
+            let places = schedule::Places::here()?;
+            let env = doctor::Env {
+                now: now(),
+                bin_dir: None,
+                places: &places,
+            };
+            let v = doctor::run(&drive, &profile, &env)?;
+            let failed = v["status"] == "fail";
+            output::emit(cli.common.json, doctor::SCHEMA, v, doctor::render);
+            if failed {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Command::Root { profile } => {

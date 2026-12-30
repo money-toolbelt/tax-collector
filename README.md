@@ -229,6 +229,80 @@ would have nothing to write is exit 6 without it too. One pull runs at a
 time on a Mac: a second is refused (`pull_running`), not queued. Each
 capture is written as soon as it is read.
 
+## Schedule
+
+```sh
+taxc schedule install --profile <NAME> [--every-hours 24]
+taxc schedule status --profile <NAME>
+taxc schedule uninstall --profile <NAME>
+taxc schedule run --profile <NAME>        # what the agent runs, by hand
+```
+
+`install` writes one LaunchAgent, `com.piekstra.taxc.<NAME>`, to
+`~/Library/LaunchAgents` and loads it in the owner's own session
+(`launchctl bootstrap gui/<uid>`), never as root. It runs
+`taxc --json schedule run --profile <NAME> --force`: a pull, then the docs
+index, one after the other, so the index never races the pull. A step that
+fails is reported and the next still runs. The run's exit is the pull's,
+or the index's when the pull's is 0.
+
+The agent runs every `--every-hours` (1 to 168, 24 by default; anything
+else is exit 2 before anything asks). It runs with the `PATH` and, when
+set, the `XDG_CONFIG_HOME` of the shell that installed it, so it finds the
+provider CLIs, gdrv and their config; install again after changing either.
+It does not run at load. It names taxc by the path it was installed from
+(not the file a symlink points to), so an upgrade in place keeps it
+working; `status` and `doctor` say when that file is gone.
+
+Each run appends a summary (`tax-schedule-run/v1`) to
+`~/.local/state/taxc/schedule-<NAME>.log`: each step's exit, the pull's
+counts, and the index's count. It never holds the captures' rows; those
+are in the data root's `collector-status.json`. The directory is 0700 and
+the log 0600, and each run keeps the log to its last 2000 lines.
+
+Installing again replaces the agent; if the new one does not load, the one
+it replaced is put back and loaded again, and the error says what is
+loaded. `install`, `uninstall` and `run` ask first, and without a terminal
+need `--force`. `status` (`tax-schedule/v1`, the same keys from `install`
+and `uninstall`, where `removed` is set) reads the plist and `launchctl
+print`: installed, loaded, the taxc it runs and whether it is there, the
+interval, the last exit code, and the log's size and time.
+`launchctl_error` is set when launchd could not be asked, which is not the
+same as not loaded.
+
+A scheduled run has no terminal, so a Keychain read that needs a person waits
+60 seconds and ends in exit 3. That run's summary says which step stopped,
+and the next run asks again; it does not retry inside a run. After a new
+taxc build, run one pull by hand first so its Keychain dialog can be
+answered with Always Allow.
+
+## Doctor
+
+```sh
+taxc doctor --profile <NAME>
+```
+
+Checks what a scheduled run needs, in order, and says what to do about each
+(`tax-doctor/v1`). It changes nothing. Exit 1 when a check fails, 0 when
+each is `ok` or `warn`. A check that cannot read Drive fails on its own,
+and the others still run.
+
+| Check | Looks at |
+|---|---|
+| `sign-in` | taxc's Drive profile is configured (no Keychain read) |
+| `data-root` | exactly one folder carries the mark |
+| `settings` | `collector.json` reads and names Tax Docs |
+| `docs-index` | `docs-index.json` is there and not stale, by any `stale_reason` |
+| `entities` | `entities.json` reads (only when it does not) |
+| `last-pull` | `collector-status.json`: when, and which captures did not come in |
+| `gdrv` | on `PATH`, and its `--version` |
+| `provider:<cli>` | each CLI an entity links: on `PATH`, and its `--version`. A name that is not a bare file name is never run (`provider` fails) |
+| `schedule` | the LaunchAgent is installed, the taxc it runs is there, launchd could be asked, it is loaded, and its last exit |
+
+The `data-root` check and those after it read Drive, which may raise taxc's
+Keychain dialog once. A CLI's version is read with `--version`, which reads
+no Keychain. A pull older than 48 hours is a warning.
+
 ## Output and exit codes
 
 Every command prints one JSON document with `--json`, tagged
