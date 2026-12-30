@@ -26,6 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 md5 = "0.7"
+tax-core = { git = "https://github.com/money-toolbelt/tax-engine", rev = "f4cbc09bd8b3432561235fb489619f73bc7c92b0" }
 
 [dev-dependencies]
 assert_cmd = "2"

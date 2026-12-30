@@ -2152,7 +2152,18 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tax-core",
  "tempfile",
+]
+
+[[package]]
+name = "tax-core"
+version = "0.1.0"
+source = "git+https://github.com/money-toolbelt/tax-engine?rev=f4cbc09bd8b3432561235fb489619f73bc7c92b0#f4cbc09bd8b3432561235fb489619f73bc7c92b0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

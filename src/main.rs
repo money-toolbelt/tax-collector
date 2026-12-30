@@ -19,6 +19,8 @@ mod gdrv;
 mod layout;
 mod migrate;
 mod process;
+mod provider;
+mod pull;
 mod root;
 
 use drive::BIN;
@@ -26,7 +28,7 @@ use drive::BIN;
 const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
 
 /// The commands this build has, for `info`.
-const CAPABILITIES: &[&str] = &["drive", "migrate", "root"];
+const CAPABILITIES: &[&str] = &["drive", "migrate", "root", "pull"];
 
 /// The Mac collector for a Drive-backed tax workspace.
 #[derive(Parser, Debug)]
@@ -55,6 +57,11 @@ enum Command {
     /// taxc makes in the owner's Drive, and index its documents (linked, not
     /// copied). Reads the predecessor's tree only. Safe to run again.
     Migrate(migrate::MigrateArgs),
+    /// Run the provider CLIs the entities link and write their positions,
+    /// trades and income into the data root, as tax-engine reads them.
+    /// Exit 3 when one needs a sign-in, 5 when one was down, 4 when one has
+    /// published nothing yet; the report is printed either way.
+    Pull(pull::PullArgs),
     /// The tax data root this Drive profile sees: its id, name and files
     /// (tax-data-root/v1). Exit 4 when there is none yet.
     Root {
@@ -118,6 +125,26 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 &mut ask,
             )?;
             output::emit(cli.common.json, migrate::SCHEMA, v, migrate::render);
+            Ok(())
+        }
+        Command::Pull(args) => {
+            let drive = drive::cli()?;
+            let env = pull::Env::today(now());
+            let checked = pull::check(&drive, args, &env)?;
+            if !args.dry_run {
+                confirm::require_confirmable(
+                    args.force,
+                    cli.common.interactive(),
+                    "a pull writes to the data root",
+                )?;
+            }
+            let force = args.force;
+            let mut ask = |prompt: &str| confirm::confirm(force, prompt);
+            let outcome = pull::run(&drive, &checked, args, &env, &mut ask)?;
+            output::emit(cli.common.json, pull::SCHEMA, outcome.dto, pull::render);
+            if outcome.exit != 0 {
+                std::process::exit(outcome.exit);
+            }
             Ok(())
         }
         Command::Root { profile } => {
