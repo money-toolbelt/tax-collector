@@ -3,9 +3,18 @@
 //! opens each in Drive under the owner's own session. The app never reads
 //! a document's bytes, and the documents are never copied (decision D1).
 //!
-//! The index says when it was made (`generated_at`) and when it goes stale
-//! (`stale_after`, `max_age_hours` later). A reader past `stale_after`
-//! treats it as out of date: a document added since is not in it.
+//! A reader treats the index as out of date when any of these holds (the
+//! reasons [`stale_reason`] gives):
+//!
+//! | Reason | When |
+//! |---|---|
+//! | `unattributed` | It has no `attribution` object (made before taxc wrote one) |
+//! | `attribution_failed` | `attribution.error` is not null: the entities did not read when it was made |
+//! | `entities_changed` | `attribution.entities_md5` is not the md5 of the data root's `entities.json` now, as hex: the md5 of the file's bytes, which is Drive's own `md5Checksum` for it. `null` there means there was no `entities.json`, so one there now differs too, and so does one removed |
+//! | `expired` | Now is past `stale_after` (`generated_at` plus `max_age_hours`), or `stale_after` is not `YYYY-MM-DDTHH:MM:SSZ` |
+//!
+//! A document added to Tax Docs after `generated_at` is not in the index;
+//! `stale_after` bounds how long that can go unnoticed.
 
 use clap::{Args, Subcommand};
 use pk_cli_config::profile::ProfileName;
@@ -173,7 +182,7 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         2 => 28,
         _ => return None,
     };
-    if d == 0 || d > month_days || h > 23 || mi > 59 || s > 60 {
+    if d == 0 || d > month_days || h > 23 || mi > 59 || s > 59 {
         return None;
     }
     let days = pk_cli_core::dates::days_from_civil((i64::from(y), mo, d));
@@ -560,6 +569,7 @@ mod tests {
             "2026-04-31T00:00:00Z",
             "2026-01-01T24:00:00Z",
             "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
             "+026-01-01T00:00:00Z",
             "2026-+1-01T00:00:00Z",
             "2026/01/01T00:00:00Z",

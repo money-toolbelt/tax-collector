@@ -315,9 +315,13 @@ pub fn run(
     }
 
     // The entities just copied attribute the documents. Ones that do not
-    // read do not stop a migration whose state is already written: the
-    // index records why (so it reads as stale), and so does the output.
-    let attribution = docs::Attribution::read(&root)?;
+    // read, or a Drive failure reading them, do not stop a migration whose
+    // state is already written: the index records why (so it reads as
+    // stale), and so does the output.
+    let attribution = docs::Attribution::read(&root).unwrap_or_else(|e| docs::Attribution {
+        error: Some(format!("reading {}: {e}", tax_core::store::ENTITIES_FILE)),
+        ..docs::Attribution::default()
+    });
     let index = docs::build(
         &items,
         &from.folder,
@@ -937,6 +941,31 @@ mod tests {
         let (profile, other) = check(&h.cli(), &a).unwrap();
         let err = run(&h.cli(), &g.gdrv, &profile, &other, &a, &env, &mut yes).unwrap_err();
         assert_eq!(err.reason(), Some(OTHER_SOURCE));
+    }
+
+    #[test]
+    fn entities_drive_does_not_give_leave_the_index_marked_too() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        // A first run reads nothing from the data root before the copy, so
+        // the first download is the entities' read for attribution.
+        h.fake.fail_next(
+            "alt=media",
+            400,
+            "badRequest",
+            1,
+            pk_cli_drive::google::fake::When::Before,
+        );
+        let v = migrate(&h, &g, false, false);
+        assert_eq!(v["copied"], 4);
+        let error = v["docs_index"]["attribution_error"].as_str().unwrap();
+        assert!(error.starts_with("reading entities.json"), "{error}");
+        let root = Root::open(&h.cli(), &ProfileName::parse(PROFILE).unwrap()).unwrap();
+        let record: Value =
+            serde_json::from_str(&root.read(layout::MIGRATION_FILE).unwrap().unwrap()).unwrap();
+        assert_eq!(record["complete"], true);
     }
 
     #[test]
