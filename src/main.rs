@@ -180,7 +180,8 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let gdrv = gdrv::Gdrv::locate()?;
             let force = args.force;
             let mut ask = |prompt: &str| confirm::confirm(force, prompt);
-            let v = docs::index(&drive, &gdrv, &profile, args, now(), &mut ask)?;
+            let lock_dir = root::lock_dir()?;
+            let v = docs::index(&drive, &gdrv, &profile, args, now(), &lock_dir, &mut ask)?;
             output::emit(cli.common.json, docs::INDEX_SCHEMA, v, docs::render_index);
             Ok(())
         }
@@ -206,7 +207,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         args.common.force,
                         &format!(
                             "Install a LaunchAgent that runs `{}` (a pull, then the docs \
-                             index) every {} h?",
+                             index) every {} h? A scheduled run in progress is stopped.",
                             schedule::command(&profile),
                             args.every_hours
                         ),
@@ -214,6 +215,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     // The path taxc was run by, not the file a symlink names, so
                     // an upgrade behind the same path keeps the agent working.
                     let exe = std::env::current_exe()
+                        .and_then(std::path::absolute)
                         .map_err(|e| CliError::Other(format!("finding taxc's own path: {e}")))?;
                     schedule::install(&places, &profile, &exe, args.every_hours)?
                 }
@@ -241,8 +243,12 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                         args.force,
                         &format!("Pull and rebuild the docs index for `{profile}`?"),
                     )?;
-                    let _ = schedule::trim_log(&places.log(&profile), schedule::LOG_KEEP_LINES);
-                    let (v, exit) = schedule::run(&drive, &profile, now());
+                    let trimmed =
+                        schedule::trim_log(&places.log(&profile), schedule::LOG_KEEP_LINES);
+                    let lock_dir = root::lock_dir()?;
+                    let (mut v, exit) =
+                        schedule::run(&drive, &profile, now(), &lock_dir, gdrv::Gdrv::locate());
+                    v["log_trim_error"] = serde_json::json!(trimmed.err().map(|e| e.to_string()));
                     output::emit(
                         cli.common.json,
                         schedule::RUN_SCHEMA,

@@ -303,15 +303,25 @@ pub type Confirm<'a> = &'a mut dyn FnMut(&str) -> Result<(), CliError>;
 
 /// Rebuild the index: list the Tax Docs tree, attribute each document, and
 /// write `docs-index.json` unless a dry run.
+#[allow(clippy::too_many_arguments)]
 pub fn index(
     cli: &DriveCli,
     gdrv: &Gdrv,
     profile: &ProfileName,
     args: &IndexArgs,
     now: i64,
+    lock_dir: &std::path::Path,
     confirm: Confirm<'_>,
 ) -> Result<Value, CliError> {
     cli.require_configured(profile)?;
+    // The index is written under the pull's lock, so it never describes a
+    // data root a pull is part way through writing. A dry run writes
+    // nothing and takes no lock.
+    let _running = if args.dry_run {
+        None
+    } else {
+        Some(crate::pull::pull_lock(lock_dir)?)
+    };
     let root = Root::open(cli, profile)?;
     let (settings, address) = source(&root)?;
     let attribution = Attribution::read(&root)?;
@@ -618,9 +628,15 @@ mod tests {
                 dry_run,
                 force: true,
             };
-            index(&h.cli(), &g.gdrv, &profile(), &args, NOW, &mut |_: &str| {
-                Ok(())
-            })
+            index(
+                &h.cli(),
+                &g.gdrv,
+                &profile(),
+                &args,
+                NOW,
+                h.tmp.path(),
+                &mut |_: &str| Ok(()),
+            )
         }
 
         #[test]
@@ -678,15 +694,33 @@ mod tests {
                 dry_run: false,
                 force: false,
             };
-            let err = index(&h.cli(), &g.gdrv, &profile(), &args, NOW, &mut |_: &str| {
-                Err(CliError::Other("declined".into()))
-            })
+            let err = index(
+                &h.cli(),
+                &g.gdrv,
+                &profile(),
+                &args,
+                NOW,
+                h.tmp.path(),
+                &mut |_: &str| Err(CliError::Other("declined".into())),
+            )
             .unwrap_err();
             assert!(err.to_string().contains("declined"), "{err}");
             assert_eq!(
                 status(&h.cli(), &profile(), NOW).unwrap_err().exit_code(),
                 4
             );
+        }
+
+        #[test]
+        fn an_index_is_not_written_while_a_pull_runs() {
+            let (h, g) = setup(Some(json!({"tax_docs": ADDRESS})));
+            let held = crate::pull::pull_lock(h.tmp.path()).unwrap();
+            let err = run(&h, &g, false).unwrap_err();
+            assert_eq!(err.reason(), Some(crate::pull::PULL_RUNNING));
+            assert!(g.calls().is_empty(), "nothing was listed");
+            run(&h, &g, true).expect("a dry run takes no lock");
+            drop(held);
+            run(&h, &g, false).unwrap();
         }
 
         #[test]

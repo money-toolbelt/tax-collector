@@ -120,12 +120,17 @@ impl Env {
     /// Today, with the lock in taxc's config directory. A pull without its
     /// lock does not run.
     pub fn today(now: i64) -> Result<Env, CliError> {
-        Ok(Env {
+        Ok(Env::at(now, crate::root::lock_dir()?))
+    }
+
+    /// The day `now` falls on, with the lock in `lock_dir`.
+    pub fn at(now: i64, lock_dir: std::path::PathBuf) -> Env {
+        Env {
             as_of: pk_cli_core::dates::fmt_iso(pk_cli_core::dates::civil_from_unix_local(now)),
             now,
             bin_dir: None,
-            lock_dir: crate::root::lock_dir()?,
-        })
+            lock_dir,
+        }
     }
 }
 
@@ -556,7 +561,9 @@ fn read_stored(root: &Root, rel: &str) -> Result<Option<Value>, Failure> {
 }
 
 /// The lock held for a whole pull: a second pull is refused, not queued.
-fn pull_lock(dir: &std::path::Path) -> Result<std::fs::File, CliError> {
+/// The one lock every writer of captures and the docs index holds on this
+/// Mac: a pull, and `taxc docs index`. Released when the file is dropped.
+pub(crate) fn pull_lock(dir: &std::path::Path) -> Result<std::fs::File, CliError> {
     std::fs::create_dir_all(dir).map_err(|e| CliError::Other(format!("{}: {e}", dir.display())))?;
     let path = dir.join("pull.lock");
     let file = std::fs::OpenOptions::new()
@@ -568,7 +575,7 @@ fn pull_lock(dir: &std::path::Path) -> Result<std::fs::File, CliError> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CliError::Other(
-            "another taxc pull is running on this Mac; nothing was run".into(),
+            "another taxc pull or docs index is running on this Mac; nothing was run".into(),
         )
         .because(PULL_RUNNING)
         .with_remedy("let it finish; its report is in collector-status.json")),
