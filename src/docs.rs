@@ -81,7 +81,7 @@ pub fn build(
     source_folder: &str,
     now: i64,
     max_age_hours: u64,
-    entities: &[Entity],
+    attribution: &Attribution,
 ) -> Value {
     let mut documents: Vec<&Item> = items
         .iter()
@@ -95,10 +95,14 @@ pub fn build(
         "max_age_hours": max_age_hours,
         "stale_after": pk_cli_core::dates::fmt_rfc3339(now.saturating_add(max_age_secs)),
         "source": {"folder": source_folder},
+        "attribution": {
+            "entities_md5": attribution.md5,
+            "error": attribution.error,
+        },
         "count": documents.len(),
         "documents": documents
             .into_iter()
-            .map(|d| entry(d, entities))
+            .map(|d| entry(d, &attribution.entities))
             .collect::<Vec<_>>(),
     })
 }
@@ -111,27 +115,69 @@ pub fn max_age_hours(settings: Option<&Value>) -> u64 {
         .unwrap_or(DEFAULT_MAX_AGE_HOURS)
 }
 
-/// Whether an index is past its `stale_after` at `now`. One that does not
-/// say is stale.
-pub fn is_stale(index: &Value, now: i64) -> bool {
-    index["stale_after"]
+/// Why an index is out of date at `now`, if it is. `entities_md5` is the
+/// md5 of the data root's `entities.json` now (`None` when there is none).
+///
+/// | Reason | When |
+/// |---|---|
+/// | `unattributed` | It says nothing of the entities it was attributed with |
+/// | `attribution_failed` | The entities did not read when it was made |
+/// | `entities_changed` | `entities.json` is not the one it was attributed with |
+/// | `expired` | Past its `stale_after`, or it gives none that reads |
+pub fn stale_reason(index: &Value, now: i64, entities_md5: Option<&str>) -> Option<&'static str> {
+    let attribution = &index["attribution"];
+    if !attribution.is_object() {
+        return Some("unattributed");
+    }
+    if !attribution["error"].is_null() {
+        return Some("attribution_failed");
+    }
+    if attribution["entities_md5"].as_str() != entities_md5 {
+        return Some("entities_changed");
+    }
+    let expired = index["stale_after"]
         .as_str()
         .and_then(parse_rfc3339)
-        .is_none_or(|after| now > after)
+        .is_none_or(|after| now > after);
+    expired.then_some("expired")
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` as Unix seconds (the form this crate writes).
+/// Anything else, a field out of range included, is `None`.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let b = text.as_bytes();
-    if b.len() != 20 || b[10] != b'T' || b[19] != b'Z' {
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| text.get(r)?.parse::<i64>().ok();
+    let num = |r: std::ops::Range<usize>| -> Option<u32> {
+        let field = text.get(r)?;
+        field
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| field.parse().ok())?
+    };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    let days =
-        pk_cli_core::dates::days_from_civil((y, u32::try_from(mo).ok()?, u32::try_from(d).ok()?));
-    Some(days * 86_400 + h * 3600 + mi * 60 + s)
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d == 0 || d > month_days || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let days = pk_cli_core::dates::days_from_civil((i64::from(y), mo, d));
+    Some(days * 86_400 + i64::from(h) * 3600 + i64::from(mi) * 60 + i64::from(s))
 }
 
 // ------------------------------------------------------------- the command
@@ -185,12 +231,49 @@ fn source(root: &Root) -> Result<(Option<Value>, Address), CliError> {
     Ok((Some(settings), address))
 }
 
-/// The entities in the data root, for attribution. None is an empty list.
-pub fn entities(root: &Root) -> Result<Vec<Entity>, CliError> {
-    let Some(text) = root.read(tax_core::store::ENTITIES_FILE)? else {
-        return Ok(Vec::new());
-    };
-    entities_from(&text)
+/// What an index's documents are attributed with: the data root's entities,
+/// the md5 of the `entities.json` they came from, and why they did not
+/// read, if they did not.
+#[derive(Debug, Default)]
+pub struct Attribution {
+    pub entities: Vec<Entity>,
+    pub md5: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Attribution {
+    /// The data root's entities. One that does not read is recorded in
+    /// `error`, with no entities; a Drive failure is an error.
+    pub fn read(root: &Root) -> Result<Attribution, CliError> {
+        let Some(text) = root.read(tax_core::store::ENTITIES_FILE)? else {
+            return Ok(Attribution::default());
+        };
+        let md5 = Some(text_md5(&text));
+        Ok(match entities_from(&text) {
+            Ok(entities) => Attribution {
+                entities,
+                md5,
+                error: None,
+            },
+            Err(e) => Attribution {
+                entities: Vec::new(),
+                md5,
+                error: Some(e.to_string()),
+            },
+        })
+    }
+}
+
+/// The md5 of a text, as hex.
+pub fn text_md5(text: &str) -> String {
+    format!("{:x}", md5::compute(text.as_bytes()))
+}
+
+/// The md5 of the data root's `entities.json` now, if there is one.
+pub fn entities_md5(root: &Root) -> Result<Option<String>, CliError> {
+    Ok(root
+        .read(tax_core::store::ENTITIES_FILE)?
+        .map(|t| text_md5(&t)))
 }
 
 /// The entities in an `entities.json` text.
@@ -222,14 +305,22 @@ pub fn index(
     cli.require_configured(profile)?;
     let root = Root::open(cli, profile)?;
     let (settings, address) = source(&root)?;
-    let entities = entities(&root)?;
+    let attribution = Attribution::read(&root)?;
+    if let Some(error) = &attribution.error {
+        return Err(
+            CliError::Other(format!("{error}; nothing was written")).with_remedy(format!(
+                "put {} right in Drive",
+                tax_core::store::ENTITIES_FILE
+            )),
+        );
+    }
     let items = gdrv.list_tree(&address)?;
     let index = build(
         &items,
         &address.folder,
         now,
         max_age_hours(settings.as_ref()),
-        &entities,
+        &attribution,
     );
     let previous = root
         .read(layout::DOCS_INDEX_FILE)?
@@ -274,12 +365,14 @@ pub fn status(cli: &DriveCli, profile: &ProfileName, now: i64) -> Result<Value, 
     })?;
     let index: Value = serde_json::from_str(&text)
         .map_err(|e| CliError::Other(format!("{} is not JSON: {e}", layout::DOCS_INDEX_FILE)))?;
+    let reason = stale_reason(&index, now, entities_md5(&root)?.as_deref());
     Ok(json!({
         "profile": profile.as_str(),
         "count": index["count"],
         "generated_at": index["generated_at"],
         "stale_after": index["stale_after"],
-        "stale": is_stale(&index, now),
+        "stale": reason.is_some(),
+        "stale_reason": reason,
     }))
 }
 
@@ -304,10 +397,9 @@ pub fn render_status(v: &Value) {
         v["count"],
         v["generated_at"].as_str().unwrap_or("?"),
         v["stale_after"].as_str().unwrap_or("?"),
-        if v["stale"] == true {
-            ": STALE, run `taxc docs index`"
-        } else {
-            ""
+        match v["stale_reason"].as_str() {
+            Some(reason) => format!(": STALE ({reason}), run `taxc docs index`"),
+            None => String::new(),
         }
     );
 }
@@ -339,7 +431,13 @@ mod tests {
             item("loose.pdf", "file", "d3"),
         ];
         // 2026-01-01T00:00:00Z
-        let index = build(&items, "folderTaxDocs", 1_767_225_600, 24, &[]);
+        let index = build(
+            &items,
+            "folderTaxDocs",
+            1_767_225_600,
+            24,
+            &Attribution::default(),
+        );
         assert_eq!(index["schema"], "tax-docs-index/v1");
         assert_eq!(index["generated_at"], "2026-01-01T00:00:00Z");
         assert_eq!(index["stale_after"], "2026-01-02T00:00:00Z");
@@ -390,7 +488,13 @@ mod tests {
             item("2025/Employment/2025_W-2_Example.pdf", "file", "d1"),
             item("inbox/scan.pdf", "file", "d2"),
         ];
-        let index = build(&items, "f", 0, 24, &[invented_entity()]);
+        let attribution = Attribution {
+            entities: vec![invented_entity()],
+            md5: Some("m".into()),
+            error: None,
+        };
+        let index = build(&items, "f", 0, 24, &attribution);
+        assert_eq!(index["attribution"]["entities_md5"], "m");
         let docs = index["documents"].as_array().unwrap();
         assert_eq!(docs[0]["entities"], json!(["example-employer"]));
         assert_eq!(docs[0]["forms"], json!(["W-2"]));
@@ -400,12 +504,69 @@ mod tests {
 
     #[test]
     fn an_index_goes_stale_after_its_time() {
-        let index = build(&[], "f", 1_767_225_600, 24, &[]);
-        assert!(!is_stale(&index, 1_767_225_600 + 3600));
-        assert!(is_stale(&index, 1_767_225_600 + 25 * 3600));
-        assert!(is_stale(&json!({}), 0));
+        let index = build(&[], "f", 1_767_225_600, 24, &Attribution::default());
+        assert_eq!(stale_reason(&index, 1_767_225_600 + 3600, None), None);
+        assert_eq!(
+            stale_reason(&index, 1_767_225_600 + 25 * 3600, None),
+            Some("expired")
+        );
+        let mut undated = index.clone();
+        undated["stale_after"] = json!("2026-13-45T99:99:99Z");
+        assert_eq!(stale_reason(&undated, 0, None), Some("expired"));
+    }
+
+    #[test]
+    fn an_index_goes_stale_when_its_attribution_does() {
+        let at = 1_767_225_600;
+        let made = |md5: Option<&str>, error: Option<&str>| {
+            let a = Attribution {
+                entities: Vec::new(),
+                md5: md5.map(str::to_string),
+                error: error.map(str::to_string),
+            };
+            build(&[], "f", at, 24, &a)
+        };
+        let index = made(Some("aa"), None);
+        assert_eq!(stale_reason(&index, at, Some("aa")), None);
+        assert_eq!(
+            stale_reason(&index, at, Some("bb")),
+            Some("entities_changed")
+        );
+        assert_eq!(stale_reason(&index, at, None), Some("entities_changed"));
+        assert_eq!(
+            stale_reason(&made(None, None), at, Some("aa")),
+            Some("entities_changed"),
+            "entities added after the index"
+        );
+        assert_eq!(
+            stale_reason(&made(Some("aa"), Some("torn")), at, Some("aa")),
+            Some("attribution_failed")
+        );
+        assert_eq!(
+            stale_reason(&json!({"stale_after": "2099-01-01T00:00:00Z"}), at, None),
+            Some("unattributed")
+        );
+    }
+
+    #[test]
+    fn only_the_form_this_crate_writes_is_a_time() {
         assert_eq!(parse_rfc3339("2026-01-01T00:00:00Z"), Some(1_767_225_600));
-        assert_eq!(parse_rfc3339("2026-01-01"), None);
+        assert_eq!(parse_rfc3339("2024-02-29T23:59:59Z"), Some(1_709_251_199));
+        for bad in [
+            "2026-01-01",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "+026-01-01T00:00:00Z",
+            "2026-+1-01T00:00:00Z",
+            "2026/01/01T00:00:00Z",
+            "2026-01-01T00:00:00+",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
     }
 
     mod command {
@@ -460,8 +621,9 @@ mod tests {
             let dry = run(&h, &g, true).unwrap();
             assert_eq!(dry["count"], 2);
             assert_eq!(dry["written"], false);
-            assert!(
-                status(&h.cli(), &profile(), NOW).is_err(),
+            assert_eq!(
+                status(&h.cli(), &profile(), NOW).unwrap_err().exit_code(),
+                4,
                 "a dry run writes nothing"
             );
 
@@ -483,8 +645,48 @@ mod tests {
 
             let fresh = status(&h.cli(), &profile(), NOW + 3600).unwrap();
             assert_eq!(fresh["stale"], false);
+            assert_eq!(fresh["stale_reason"], Value::Null);
             let old = status(&h.cli(), &profile(), NOW + 25 * 3600).unwrap();
             assert_eq!(old["stale"], true);
+            assert_eq!(old["stale_reason"], "expired");
+
+            // An entity added a day later makes it stale at once.
+            root.write(
+                "entities.json",
+                &json!({"schema": "tax-entities/v1", "entities": []}).to_string(),
+            )
+            .unwrap();
+            let changed = status(&h.cli(), &profile(), NOW + 3600).unwrap();
+            assert_eq!(changed["stale_reason"], "entities_changed");
+        }
+
+        #[test]
+        fn an_index_declined_at_the_prompt_is_not_written() {
+            let (h, g) = setup(Some(json!({"tax_docs": ADDRESS})));
+            let args = IndexArgs {
+                profile: Some(PROFILE.into()),
+                dry_run: false,
+                force: false,
+            };
+            let err = index(&h.cli(), &g.gdrv, &profile(), &args, NOW, &mut |_: &str| {
+                Err(CliError::Other("declined".into()))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("declined"), "{err}");
+            assert_eq!(
+                status(&h.cli(), &profile(), NOW).unwrap_err().exit_code(),
+                4
+            );
+        }
+
+        #[test]
+        fn entities_that_do_not_read_stop_the_index() {
+            let (h, g) = setup(Some(json!({"tax_docs": ADDRESS})));
+            let root = Root::open(&h.cli(), &profile()).unwrap();
+            root.write("entities.json", "{ torn").unwrap();
+            let err = run(&h, &g, false).unwrap_err();
+            assert!(err.to_string().contains("nothing was written"), "{err}");
+            assert!(g.calls().is_empty(), "the tree is not listed");
         }
 
         #[test]

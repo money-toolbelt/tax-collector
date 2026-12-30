@@ -243,6 +243,19 @@ fn install_interrupt_handler() {
                 }
             }
             for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // A signal the launcher set to be ignored (`nohup`, a script
+                // in the background) stays ignored: taxc then outlives it,
+                // as it was asked to, and so do its children.
+                // SAFETY: sigaction with no new action only reads the
+                // current one into `old`.
+                let ignored = unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                        && old.sa_sigaction == libc::SIG_IGN
+                };
+                if ignored {
+                    continue;
+                }
                 // SAFETY: installs a handler that only calls
                 // async-signal-safe functions.
                 unsafe {
@@ -367,23 +380,34 @@ mod tests {
         let _ = run(&bin, &[], None, Duration::from_secs(60));
     }
 
-    #[test]
-    fn an_interrupt_stops_the_children_with_taxc() {
-        use std::os::unix::process::ExitStatusExt;
-        let dir = tempfile::tempdir().unwrap();
-        let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+    /// The helper test in a process of its own, running a child; its pid,
+    /// and the child's once it is running. `ignore_hangup` starts it as
+    /// `nohup` would.
+    fn start_helper(dir: &std::path::Path, ignore_hangup: bool) -> (std::process::Child, i32) {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "process::tests::interrupt_helper",
                 "--ignored",
                 "--nocapture",
             ])
-            .env("TAXC_INTERRUPT_DIR", dir.path())
+            .env("TAXC_INTERRUPT_DIR", dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid_file = dir.path().join("child.pid");
+            .stderr(Stdio::null());
+        if ignore_hangup {
+            // SAFETY: signal(2) is async-signal-safe, as pre_exec requires;
+            // an ignored disposition is kept across exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        let helper = command.spawn().unwrap();
+        let pid_file = dir.join("child.pid");
         let started = Instant::now();
         while !pid_file.is_file()
             || std::fs::read_to_string(&pid_file)
@@ -397,26 +421,60 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        let child: i32 = std::fs::read_to_string(&pid_file)
+        let child = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        // SAFETY: signals the helper this test started.
+        (helper, child)
+    }
+
+    fn signal(pid: u32, sig: libc::c_int) {
+        // SAFETY: signals a process this test started.
         unsafe {
-            libc::kill(i32::try_from(helper.id()).unwrap(), libc::SIGTERM);
+            libc::kill(i32::try_from(pid).unwrap(), sig);
         }
-        let status = helper.wait().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    }
+
+    /// Waits until `pid` is gone, for at most 5 seconds.
+    fn assert_gone(pid: i32) {
         let gone = Instant::now();
         // SAFETY: signal 0 only asks whether the process exists.
-        while unsafe { libc::kill(child, 0) } == 0 {
+        while unsafe { libc::kill(pid, 0) } == 0 {
             assert!(
                 gone.elapsed() < Duration::from_secs(5),
                 "the child outlived taxc"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn an_interrupt_stops_the_children_with_taxc() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut helper, child) = start_helper(dir.path(), false);
+        signal(helper.id(), libc::SIGTERM);
+        let status = helper.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert_gone(child);
+    }
+
+    #[test]
+    fn a_hangup_the_launcher_ignored_stays_ignored() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut helper, child) = start_helper(dir.path(), true);
+        signal(helper.id(), libc::SIGHUP);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(helper.try_wait().unwrap().is_none(), "taxc ended on SIGHUP");
+        // SAFETY: signal 0 only asks whether the process exists.
+        assert_eq!(unsafe { libc::kill(child, 0) }, 0, "the child ended");
+        // The signals it was not told to ignore still stop both.
+        signal(helper.id(), libc::SIGTERM);
+        let status = helper.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert_gone(child);
     }
 
     #[test]
