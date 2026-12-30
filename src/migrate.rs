@@ -30,6 +30,9 @@ use crate::root::{self, Found, Root};
 /// The DTO `--json` prints, `tax-migrate/v1`.
 pub const SCHEMA: &str = "tax-migrate";
 
+/// `--from` is not the source the data root records.
+pub const OTHER_SOURCE: pk_cli_core::Reason = pk_cli_core::Reason::Provider("other_source");
+
 /// At most this many gdrv reads at once.
 const READERS: usize = 4;
 
@@ -110,8 +113,56 @@ pub fn run(
 ) -> Result<Value, CliError> {
     let now = env.now;
     cli.require_configured(profile)?;
-    let items = gdrv.list_tree(from)?;
+    // What the data root holds now. Nothing is made yet.
+    let existing = match root::find(cli, profile)? {
+        Found::One(folder) => Some(Root::at(cli, profile, folder)?),
+        Found::None => None,
+    };
+    // The settings are the owner's once written, and the migration record
+    // names the source; either one that does not read stops the run here.
+    let read_record = |file: &str| -> Result<Option<Value>, CliError> {
+        let Some(root) = &existing else {
+            return Ok(None);
+        };
+        match root.read(file)? {
+            Some(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
+                CliError::Other(format!(
+                    "{file} in the data root is not JSON: {e}; nothing was read or written"
+                ))
+                .with_remedy("put it right in Drive, or move it away")
+            }),
+            None => Ok(None),
+        }
+    };
+    let settings = read_record(layout::SETTINGS_FILE)?;
+    let previous = read_record(layout::MIGRATION_FILE)?;
+    // One data root, one source: a run from another folder than the one
+    // the root records would mix two trees as one household's. Checked
+    // before the source is listed.
+    let recorded_in = |v: &Option<Value>, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.as_ref()?.get(*k)?.as_str().map(str::to_string))
+    };
+    let recorded = recorded_in(&settings, &["tax_docs"])
+        .or_else(|| recorded_in(&previous, &["first_from", "from"]));
+    if let Some(recorded) = &recorded {
+        if *recorded != from.to_string() {
+            return Err(CliError::Usage(format!(
+                "this data root was migrated from {recorded}, not {from}; nothing was read \
+                 or written"
+            ))
+            .because(OTHER_SOURCE)
+            .with_remedy(format!(
+                "run it with --from {recorded}; to move the data root to another source, \
+                 change `tax_docs` in {} first",
+                layout::SETTINGS_FILE
+            )));
+        }
+    }
+    let first_from =
+        recorded_in(&previous, &["first_from", "from"]).unwrap_or_else(|| from.to_string());
 
+    let items = gdrv.list_tree(from)?;
     // Sort the tree. Two items at one path cannot both be copied; neither is.
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for i in &items {
@@ -138,29 +189,9 @@ pub fn run(
         }
     }
 
-    // What the data root holds now. Nothing is made yet.
-    let existing = match root::find(cli, profile)? {
-        Found::One(folder) => Some(Root::at(cli, profile, folder)?),
-        Found::None => None,
-    };
     let held: BTreeMap<String, Option<String>> = match &existing {
         Some(root) => root.list("")?.into_iter().map(|e| (e.rel, e.md5)).collect(),
         None => BTreeMap::new(),
-    };
-    // The settings are the owner's once written; one that does not read
-    // stops the run here, before anything is written.
-    let settings: Option<Value> = match &existing {
-        Some(root) => match root.read(layout::SETTINGS_FILE)? {
-            Some(text) => Some(serde_json::from_str(&text).map_err(|e| {
-                CliError::Other(format!(
-                    "{} in the data root is not JSON: {e}; nothing was written",
-                    layout::SETTINGS_FILE
-                ))
-                .with_remedy("put it right in Drive, or move it away to have taxc write a new one")
-            })?),
-            None => None,
-        },
-        None => None,
     };
     let fates: Vec<(&Item, Fate)> = state
         .iter()
@@ -282,6 +313,7 @@ pub fn run(
         "schema": layout::MIGRATION_SCHEMA,
         "migrated_at": pk_cli_core::dates::fmt_rfc3339(now),
         "from": from.to_string(),
+        "first_from": first_from,
         "copied": read.len(),
         "unverified": unverified,
         "unchanged": count(Fate::Unchanged),
@@ -810,5 +842,114 @@ mod tests {
         let real = migrate(&h, &g, false, false);
         assert_eq!(keys(&dry), keys(&real));
         assert_eq!(real["root_made"], true);
+    }
+
+    #[test]
+    fn a_second_source_is_refused() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        migrate(&h, &g, false, false);
+        let mut a = args(false, false);
+        a.from = "gdrive:owner/folderSource2".into();
+        let (profile, from) = check(&h.cli(), &a).unwrap();
+        let env = Env {
+            now: NOW,
+            lock_dir: h.tmp.path(),
+        };
+        let listed = g.calls().len();
+        for dry_run in [true, false] {
+            a.dry_run = dry_run;
+            let err = run(
+                &h.cli(),
+                &g.gdrv,
+                &profile,
+                &from,
+                &a,
+                &env,
+                &mut |_: &str| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err.exit_code(), 2);
+            assert_eq!(err.reason(), Some(OTHER_SOURCE));
+        }
+        assert_eq!(g.calls().len(), listed, "the other source was not listed");
+        let root = Root::open(&h.cli(), &profile).unwrap();
+        let record: Value =
+            serde_json::from_str(&root.read(layout::MIGRATION_FILE).unwrap().unwrap()).unwrap();
+        assert_eq!(record["first_from"], ADDRESS);
+    }
+
+    #[test]
+    fn a_root_made_while_the_plan_waited_stops_the_run() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let a = args(false, false);
+        let (profile, from) = check(&h.cli(), &a).unwrap();
+        let env = Env {
+            now: NOW,
+            lock_dir: h.tmp.path(),
+        };
+        // Another run makes the data root while this one asks.
+        let mut meanwhile = |_: &str| {
+            let other = h
+                .fake
+                .add_folder(pk_cli_drive::google::fake::MY_DRIVE, "Tax workspace");
+            h.fake
+                .set_property(&other, root::MARK_KEY, root::MARK_VALUE);
+            Ok(())
+        };
+        let err = run(&h.cli(), &g.gdrv, &profile, &from, &a, &env, &mut meanwhile).unwrap_err();
+        assert!(err.to_string().contains("appeared"), "{err}");
+        let root = Root::open(&h.cli(), &profile).unwrap();
+        assert!(root.list("").unwrap().is_empty(), "nothing written");
+    }
+
+    #[test]
+    fn a_migration_record_that_does_not_read_stops_the_run() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        migrate(&h, &g, false, false);
+        let root = Root::open(&h.cli(), &profile()).unwrap();
+        root.write(layout::SETTINGS_FILE, "{\"tax_docs\": null}")
+            .unwrap();
+        root.write(layout::MIGRATION_FILE, "{ torn").unwrap();
+        let err = attempt(&h, &g, true, false).unwrap_err();
+        assert!(err.to_string().contains("migration.json"), "{err}");
+    }
+
+    #[test]
+    fn a_source_recorded_only_in_the_migration_record_is_kept_to() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        migrate(&h, &g, false, false);
+        let root = Root::open(&h.cli(), &profile()).unwrap();
+        root.write(layout::SETTINGS_FILE, "{\"tax_docs\": 7}")
+            .unwrap();
+        let mut a = args(true, false);
+        a.from = "gdrive:owner/folderSource2".into();
+        let (profile, from) = check(&h.cli(), &a).unwrap();
+        let env = Env {
+            now: NOW,
+            lock_dir: h.tmp.path(),
+        };
+        let err = run(
+            &h.cli(),
+            &g.gdrv,
+            &profile,
+            &from,
+            &a,
+            &env,
+            &mut |_: &str| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.reason(), Some(OTHER_SOURCE));
     }
 }
