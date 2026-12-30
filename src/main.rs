@@ -1,45 +1,92 @@
-//! taxc: the Mac side of the tax workspace. It runs provider CLIs, derives
-//! pulled figures with tax-core, and uploads the results to the owner's
-//! Google Drive data root, where tax-portal reads them.
+//! taxc: the Mac side of the tax workspace. It runs provider CLIs, writes
+//! what they answer to the owner's Google Drive data root, where tax-portal
+//! reads it, and keeps a document index of the existing Tax Docs tree.
 //!
-//! This first version answers `info` only; the commands arrive in phase 2 of
-//! the plan (money-toolbelt/tax-portal docs/plan.md).
+//! The commands arrive in phase 2 of the plan (money-toolbelt/tax-portal
+//! docs/plan.md). Every command prints one JSON document with `--json`, and
+//! exits with the family's codes: 0 ok, 1 other, 2 usage, 3 sign-in,
+//! 4 not found or not published, 5 a provider or Google down, 6 a
+//! confirmation needed.
 
-use std::process::ExitCode;
+use clap::{Parser, Subcommand};
+use pk_cli_core::info::{AuthInfo, CliInfo};
+use pk_cli_core::{output, CliError, CommonArgs};
+use pk_cli_drive::google::DriveArgs;
 
-const USAGE: &str = "usage: taxc info [--json]";
+mod drive;
 
-fn info() -> serde_json::Value {
-    serde_json::json!({
-        "schema": "cli-info/v1",
-        "name": "taxc",
-        "version": env!("CARGO_PKG_VERSION"),
-        "description": env!("CARGO_PKG_DESCRIPTION"),
-        "capabilities": [],
-        "auth": { "required": false },
-    })
+use drive::BIN;
+
+const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
+
+/// The commands this build has, for `info`.
+const CAPABILITIES: &[&str] = &["drive"];
+
+/// The Mac collector for a Drive-backed tax workspace.
+#[derive(Parser, Debug)]
+#[command(
+    name = BIN,
+    version,
+    long_version = pk_cli_core::version!(),
+    about,
+    long_about = None
+)]
+struct Cli {
+    #[command(flatten)]
+    common: CommonArgs,
+
+    #[command(subcommand)]
+    command: Command,
 }
 
-fn run(args: &[String]) -> Result<String, String> {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    match words.as_slice() {
-        ["info"] | ["info", "--json"] => Ok(info().to_string()),
-        ["--version"] | ["-V"] => Ok(format!("taxc {}", env!("CARGO_PKG_VERSION"))),
-        _ => Err(USAGE.to_string()),
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// taxc's own Google Drive sign-in, with the `drive.file` scope only:
+    /// `client import --stdin`, `login`, `status`, `logout`, `profiles`.
+    /// Every one needs `--profile <NAME>`.
+    Drive(DriveArgs),
+    /// Machine-readable capability discovery (cli-info/v1).
+    Info,
+}
+
+fn info() -> CliInfo {
+    CliInfo::new(
+        BIN,
+        env!("CARGO_PKG_VERSION"),
+        REPO,
+        AuthInfo {
+            required: true,
+            method: "oauth".into(),
+            login_hint: Some(format!("{BIN} drive login --profile <NAME>")),
+        },
+        CAPABILITIES,
+    )
+    .with_build(pk_cli_core::build_info!())
+}
+
+fn run(cli: &Cli) -> Result<(), CliError> {
+    match &cli.command {
+        Command::Drive(args) => drive::cli()?.run(
+            &args.command,
+            args.profile.as_deref(),
+            cli.common.json,
+            cli.common.interactive(),
+        ),
+        Command::Info => {
+            // `info` is always JSON: it is for machines.
+            let v = serde_json::to_value(info())
+                .map_err(|e| CliError::Other(format!("serializing info: {e}")))?;
+            output::json(&v);
+            Ok(())
+        }
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
-        Ok(out) => {
-            println!("{out}");
-            ExitCode::SUCCESS
-        }
-        Err(usage) => {
-            eprintln!("{usage}");
-            ExitCode::from(2)
-        }
+fn main() {
+    // With --json, a usage error is the JSON error document.
+    let cli: Cli = pk_cli_core::args::parse();
+    if let Err(e) = run(&cli) {
+        std::process::exit(output::fail(&e, cli.common.json));
     }
 }
 
@@ -47,22 +94,18 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(s: &str) -> Vec<String> {
-        s.split_whitespace().map(String::from).collect()
-    }
-
     #[test]
     fn info_is_one_schema_tagged_document() {
-        let v: serde_json::Value =
-            serde_json::from_str(&run(&args("info --json")).unwrap()).unwrap();
+        let v = serde_json::to_value(info()).unwrap();
         assert_eq!(v["schema"], "cli-info/v1");
         assert_eq!(v["name"], "taxc");
-        assert_eq!(v["auth"]["required"], false);
+        assert_eq!(v["auth"]["required"], true);
+        assert_eq!(v["capabilities"], serde_json::json!(CAPABILITIES));
     }
 
     #[test]
-    fn an_unknown_command_is_a_usage_error() {
-        assert_eq!(run(&args("pull")).unwrap_err(), USAGE);
-        assert!(run(&[]).is_err());
+    fn the_command_tree_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }
