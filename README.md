@@ -111,6 +111,54 @@ A gdrv failure keeps gdrv's exit code. Exit 3 is gdrv's sign-in or its
 Keychain dialog: answer the dialog, and do not run the migration again at
 once.
 
+## Pull
+
+```sh
+taxc pull --profile <NAME> --dry-run       # each capture and its commands; nothing runs
+taxc pull --profile <NAME>                 # run them and write what they answer
+taxc pull --profile <NAME> --only trades --provider <CLI> --year 2025
+```
+
+A pull runs the provider CLIs that `entities.json` links (`source_cli`, read
+as `source_profile`) and writes each answer into the data root where
+tax-engine reads it:
+
+| Section | File | Envelope |
+|---|---|---|
+| `positions` | `positions/<as of>/<cli>.json` | `tax-position/v1` |
+| `trades` | `trades/<year>/<cli>.json`, read a month at a time | `tax-trades/v1` |
+| `income` | `income/<year>/<cli>.json` | `tax-income/v1` |
+
+Which commands each CLI runs comes from tax-engine's registries, so the
+collector and the engine cannot disagree about a feed. A capture is
+all-or-nothing: if any feed it needs fails, nothing of it is written and the
+stored one stays. Each capture written carries the login it read
+(`profile`), and a file holding another login's capture is not replaced. A
+settled trades month (ended before last month began, and read after it
+ended) is reused from the stored capture instead of read again, unless its
+read warned.
+
+Each capture reports a status, and the run's record goes to
+`collector-status.json` in the data root:
+
+| Status | Meaning | Exit |
+|---|---|---|
+| `ok` | Written | 0 |
+| `needs-login` | The CLI exited 3: sign it in (`<cli> auth login`) | 3 |
+| `keychain-dialog` | The CLI exited 3, `key_not_read`: answer its dialog with Always Allow, once | 3 |
+| `provider-down` | It exited 5 or another code | 5 |
+| `no-answer` | It did not answer in time and was stopped | 5 |
+| `not-published` | It exited 4: nothing published yet | 4 |
+| `needs-profile`, `not-installed`, `other-login`, `error` | Fix what the note says | 1 |
+| `held-back` | Not run: the same CLI already asked for a person in this pull | 1 |
+| `skipped` | Not asked for (`--only`, `--provider`), or its entities are inactive | 0 |
+
+The pull ends with the most pressing exit of its captures, after printing
+the whole report. taxc never signs a provider in and never runs a CLI again
+in the same pull after it asked for a person: each run of a CLI waiting on
+the Keychain raises another dialog. A pull that writes asks first; without a
+terminal it needs `--force`.
+
 ## Output and exit codes
 
 Every command prints one JSON document with `--json`, tagged

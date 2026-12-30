@@ -29,4 +29,7 @@ multiple-versions = "warn"
 unknown-registry = "deny"
 unknown-git = "deny"
 # The family's shared crates (pk-cli-*) are tag-pinned git dependencies.
-allow-git = ["https://github.com/piekstra/cli-common"]
+allow-git = [
+    "https://github.com/piekstra/cli-common",
+    "https://github.com/money-toolbelt/tax-engine",
+]
