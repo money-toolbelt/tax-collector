@@ -639,7 +639,7 @@ mod tests {
     fn logging(dir: &Path, print: &str, bootstrap_exit: i32) -> (Places, PathBuf) {
         let log = dir.join("launchctl.log");
         let body = format!(
-            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) {print} ;;\n  bootstrap) exit {bootstrap_exit} ;;\nesac\nexit 0",
+            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) {print} ;;\n  bootstrap) echo 'Bootstrap failed: 5: Input/output error' >&2; exit {bootstrap_exit} ;;\nesac\nexit 0",
             log.display()
         );
         (places(dir, &body), log)
@@ -737,6 +737,9 @@ mod tests {
             1 + 2 * BOOTSTRAP_TRIES as usize,
             "one good load, then each try of the new one and of the old one again"
         );
+
+        assert!(err.to_string().contains("(3 tries)"), "{err}");
+        assert!(err.to_string().contains("Input/output error"), "{err}");
 
         let fresh = tempfile::tempdir().unwrap();
         let (bad, _) = logging(fresh.path(), "exit 113", 5);
@@ -888,6 +891,33 @@ mod tests {
             assert_eq!(v["pull"]["captures"], 0);
             assert_eq!(v["docs_index"]["exit"], 4, "no Tax Docs tree is named: {v}");
             assert_eq!(exit, 4);
+        }
+
+        #[test]
+        fn a_run_while_another_writer_holds_the_lock_writes_nothing() {
+            let h = Harness::new();
+            h.signed_in();
+            let (root, _) = Root::open_or_make(&h.cli(), &profile(), h.tmp.path()).unwrap();
+            root.write(
+                crate::layout::SETTINGS_FILE,
+                &json!({"tax_docs": crate::gdrv::test_support::ADDRESS}).to_string(),
+            )
+            .unwrap();
+            root.write(
+                "entities.json",
+                &json!({"schema": "tax-entities/v1", "entities": []}).to_string(),
+            )
+            .unwrap();
+            let g = FakeGdrv::new();
+            let _held = crate::pull::pull_lock(h.tmp.path()).unwrap();
+            let (v, exit) = run(&h.cli(), &profile(), NOW, h.tmp.path(), Ok(g.gdrv.clone()));
+            // No entity links a CLI, so the pull has nothing to run and
+            // writes nothing; the index, which would write, is refused.
+            assert_eq!(v["pull"]["captures"], 0, "{v}");
+            assert_eq!(v["pull"]["status_written"], false);
+            assert_eq!(v["docs_index"]["error"]["reason"], "pull_running", "{v}");
+            assert_ne!(exit, 0);
+            assert!(root.read(crate::layout::DOCS_INDEX_FILE).unwrap().is_none());
         }
 
         #[test]

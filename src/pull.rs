@@ -112,7 +112,8 @@ pub struct Env {
     pub now: i64,
     /// Where the provider CLIs are, instead of `PATH` (tests).
     pub bin_dir: Option<std::path::PathBuf>,
-    /// Where the lock that keeps to one pull at a time lives.
+    /// Where the lock that keeps to one writer at a time lives: a pull, or
+    /// `taxc docs index`.
     pub lock_dir: std::path::PathBuf,
 }
 
@@ -381,8 +382,9 @@ pub fn run(
         root.folder.name
     ))?;
 
-    // One pull at a time on this Mac: a second would run the same CLIs again
-    // (and raise their dialogs again) and write over the first one's files.
+    // One writer at a time on this Mac (a pull, or `taxc docs index`): a
+    // second pull would run the same CLIs again (and raise their dialogs
+    // again) and write over the first one's files.
     let _running = pull_lock(&env.lock_dir)?;
     let mut held = HeldBack::default();
     for (c, row) in planned.iter().zip(rows.iter_mut()) {

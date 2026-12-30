@@ -189,10 +189,11 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
                 checks.add(
                     "data-root",
                     Level::Fail,
-                    "no folder is marked as the tax data root",
-                    Some(format!(
-                        "taxc migrate --profile {profile} --from <gdrv address>"
-                    )),
+                    format!(
+                        "no folder is marked as the tax data root; \
+                         `taxc migrate --profile {profile} --from <gdrv address>` makes one"
+                    ),
+                    None,
                 );
                 None
             }
@@ -345,10 +346,11 @@ fn root_checks(
         Ok(None) => checks.add(
             "settings",
             Level::Warn,
-            format!("no {}; a migration writes it", layout::SETTINGS_FILE),
-            Some(format!(
-                "taxc migrate --profile {profile} --from <gdrv address>"
-            )),
+            format!(
+                "no {}; `taxc migrate --profile {profile} --from <gdrv address>` writes it",
+                layout::SETTINGS_FILE
+            ),
+            None,
         ),
     }
 
@@ -540,7 +542,8 @@ mod tests {
         for c in v["checks"].as_array().unwrap() {
             if let Some(r) = c["remedy"].as_str() {
                 assert!(
-                    (r.starts_with("taxc ") || r.ends_with(" --version")) && !r.contains('`'),
+                    (r.starts_with("taxc ") || r.ends_with(" --version"))
+                        && !r.contains(['`', '<', '>']),
                     "{c}"
                 );
             }
@@ -567,7 +570,7 @@ mod tests {
         assert_eq!(v["status"], "fail");
         assert_eq!(check(&v, "sign-in")["status"], "ok");
         assert_eq!(check(&v, "data-root")["status"], "fail");
-        assert!(check(&v, "data-root")["remedy"]
+        assert!(check(&v, "data-root")["detail"]
             .as_str()
             .unwrap()
             .contains("taxc migrate"));

@@ -148,8 +148,9 @@ rule, the one its checklist uses) and the forms its filename carries for
 them (`forms`). It asks before writing; without a terminal it needs
 `--force`. `--dry-run` writes nothing. An `entities.json` that does not
 read stops it before the tree is listed. It writes under the pull's lock,
-so while a pull or another index runs on the Mac it is refused
-(`pull_running`); a dry run takes no lock.
+taken after the prompt (so a person's thinking time holds up no scheduled
+run), and reads the entities again under it. While a pull or another index
+runs on the Mac it is refused (`pull_running`); a dry run takes no lock.
 
 The index records `generated_at`, `stale_after`
 (`docs_index.max_age_hours` in `collector.json`, 7 days by default) and
