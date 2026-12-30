@@ -309,4 +309,25 @@ mod tests {
             assert!(!safe_rel(bad), "{bad}");
         }
     }
+
+    #[test]
+    fn making_the_root_waits_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = make_lock(dir.path()).unwrap();
+        assert!(dir.path().join("data-root.lock").is_file());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let flag = done.clone();
+            let path = dir.path();
+            let t = s.spawn(move || {
+                let second = make_lock(path);
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                second.is_ok()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "it waited");
+            drop(held);
+            assert!(t.join().unwrap(), "then took the lock");
+        });
+    }
 }

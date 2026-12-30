@@ -208,6 +208,12 @@ impl Gdrv {
                 timeout.as_secs()
             )));
         }
+        if ran.cut_off {
+            return Err(CliError::Upstream(format!(
+                "`{shown}` ended, but something it started kept its output open, and was \
+                 stopped; its answer may be short, so it is not used"
+            )));
+        }
         match ran.code {
             Some(0) => Ok(ran.stdout),
             code => Err(failure(&shown, code, &ran.stdout, &ran.stderr)),

@@ -92,6 +92,11 @@ must match the listing's, or the run stops (exit 5) with nothing written. A
 file the listing gives no md5 for is copied and named in `unverified`. A
 `collector.json` that does not read stops the run first, in a dry run too.
 
+A data root has one source. A run whose `--from` differs from the one
+`collector.json` records (`tax_docs`) is refused (exit 2, `other_source`),
+before anything is read; `migration.json` keeps the first source as
+`first_from`.
+
 It can run again at any time. A file whose md5 matches is `unchanged`, and
 its bytes are not read. A file the data root holds with other bytes is
 `differs` and left alone unless `--update` is given. `--dry-run` writes
