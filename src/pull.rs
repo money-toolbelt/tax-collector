@@ -113,17 +113,19 @@ pub struct Env {
     /// Where the provider CLIs are, instead of `PATH` (tests).
     pub bin_dir: Option<std::path::PathBuf>,
     /// Where the lock that keeps to one pull at a time lives.
-    pub lock_dir: Option<std::path::PathBuf>,
+    pub lock_dir: std::path::PathBuf,
 }
 
 impl Env {
-    pub fn today(now: i64) -> Env {
-        Env {
+    /// Today, with the lock in taxc's config directory. A pull without its
+    /// lock does not run.
+    pub fn today(now: i64) -> Result<Env, CliError> {
+        Ok(Env {
             as_of: pk_cli_core::dates::fmt_iso(pk_cli_core::dates::civil_from_unix_local(now)),
             now,
             bin_dir: None,
-            lock_dir: crate::root::lock_dir().ok(),
-        }
+            lock_dir: crate::root::lock_dir()?,
+        })
     }
 }
 
@@ -376,10 +378,7 @@ pub fn run(
 
     // One pull at a time on this Mac: a second would run the same CLIs again
     // (and raise their dialogs again) and write over the first one's files.
-    let _running = match &env.lock_dir {
-        Some(dir) => Some(pull_lock(dir)?),
-        None => None,
-    };
+    let _running = pull_lock(&env.lock_dir)?;
     let mut held = HeldBack::default();
     for (c, row) in planned.iter().zip(rows.iter_mut()) {
         if !c.gate.runs() {
@@ -1217,7 +1216,7 @@ mod tests {
                 as_of: as_of.into(),
                 now: 1_767_225_600,
                 bin_dir: Some(self.bins.path().to_path_buf()),
-                lock_dir: Some(self.h.tmp.path().to_path_buf()),
+                lock_dir: self.h.tmp.path().to_path_buf(),
             };
             let cli = self.h.cli();
             let checked = check(&cli, args, &env).unwrap();
@@ -1561,7 +1560,7 @@ mod tests {
             as_of: "2026-03-15".into(),
             now: 0,
             bin_dir: None,
-            lock_dir: None,
+            lock_dir: h.tmp.path().to_path_buf(),
         };
         let unknown = PullArgs {
             profile: Some(PROFILE.into()),
@@ -1590,7 +1589,7 @@ mod tests {
             as_of: "2026-03-15".into(),
             now: 0,
             bin_dir: None,
-            lock_dir: None,
+            lock_dir: h.tmp.path().to_path_buf(),
         };
         let args = PullArgs {
             profile: Some(PROFILE.into()),
@@ -1625,7 +1624,7 @@ mod tests {
             as_of: "2026-03-15".into(),
             now: 0,
             bin_dir: Some(w.bins.path().to_path_buf()),
-            lock_dir: Some(w.h.tmp.path().to_path_buf()),
+            lock_dir: w.h.tmp.path().to_path_buf(),
         };
         let args = PullArgs {
             profile: Some(PROFILE.into()),
@@ -1654,5 +1653,52 @@ mod tests {
             .unwrap()
             .iter()
             .all(|c| c["written"] == true));
+    }
+
+    #[test]
+    fn a_capture_drive_did_not_take_costs_only_that_capture() {
+        let w = World::new(&[entity("e1", ALL, Some("main"), "active")]);
+        w.cli(ALL, Some("main"), "2026-03-15");
+        // The first upload (the positions capture) is refused.
+        w.h.fake.fail_next(
+            "/upload/",
+            400,
+            "badRequest",
+            1,
+            pk_cli_drive::google::fake::When::Before,
+        );
+        let o = w.pull("2026-03-15");
+        let positions = row(&o, "positions", ALL);
+        assert_eq!(positions["status"], "write-failed", "{}", o.dto);
+        assert_eq!(positions["written"], false);
+        assert_eq!(row(&o, "trades", ALL)["status"], "ok");
+        assert_eq!(row(&o, "income", ALL)["written"], true);
+        assert_eq!(o.dto["status_written"], true);
+        assert_eq!(o.exit, 5);
+        assert!(w.root().read(&trades::rel(YEAR, ALL)).unwrap().is_some());
+        assert!(w
+            .root()
+            .read(&positions::rel("2026-03-15", ALL))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_status_record_drive_did_not_take_is_reported() {
+        let w = World::new(&[entity("e1", ALL, Some("main"), "active")]);
+        w.cli(ALL, Some("main"), "2026-03-15");
+        w.all_answer(ALL, 5, "");
+        // No capture is written, so the first upload is the status record.
+        w.h.fake.fail_next(
+            "/upload/",
+            400,
+            "badRequest",
+            1,
+            pk_cli_drive::google::fake::When::Before,
+        );
+        let o = w.pull("2026-03-15");
+        assert_eq!(o.dto["status_written"], false);
+        assert!(o.dto["status_error"].is_string());
+        assert_eq!(o.exit, 5);
     }
 }

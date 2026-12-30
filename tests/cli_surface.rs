@@ -50,6 +50,8 @@ fn every_command_renders_its_help() {
         vec!["migrate", "--help"],
         vec!["root", "--help"],
         vec!["pull", "--help"],
+        vec!["docs", "index", "--help"],
+        vec!["docs", "status", "--help"],
     ] {
         let (mut cmd, _home) = taxc();
         cmd.args(&args).assert().success();
@@ -89,6 +91,8 @@ fn a_drive_command_without_a_profile_is_a_usage_error() {
         ],
         vec!["--json", "root"],
         vec!["--json", "pull", "--dry-run"],
+        vec!["--json", "docs", "index", "--dry-run"],
+        vec!["--json", "docs", "status"],
     ] {
         let (mut cmd, _home) = taxc();
         let out = cmd.args(&args).write_stdin("").assert().code(2);

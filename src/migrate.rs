@@ -301,11 +301,16 @@ pub fn run(
         root.write(layout::SETTINGS_FILE, &pretty(&fresh)?)?;
     }
 
+    // The entities just copied attribute the documents. Ones that do not
+    // read leave the index unattributed rather than stop a migration whose
+    // state is already written; `taxc docs index` names the fault.
+    let entities = docs::entities(&root).unwrap_or_default();
     let index = docs::build(
         &items,
         &from.folder,
         now,
         docs::max_age_hours(settings.as_ref()),
+        &entities,
     );
     root.write(layout::DOCS_INDEX_FILE, &pretty(&index)?)?;
 

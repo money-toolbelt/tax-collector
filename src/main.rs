@@ -28,7 +28,7 @@ use drive::BIN;
 const REPO: &str = "https://github.com/money-toolbelt/tax-collector";
 
 /// The commands this build has, for `info`.
-const CAPABILITIES: &[&str] = &["drive", "migrate", "root", "pull"];
+const CAPABILITIES: &[&str] = &["drive", "migrate", "root", "pull", "docs"];
 
 /// The Mac collector for a Drive-backed tax workspace.
 #[derive(Parser, Debug)]
@@ -62,6 +62,10 @@ enum Command {
     /// Exit 3 when one needs a sign-in, 5 when one was down, 4 when one has
     /// published nothing yet; the report is printed either way.
     Pull(pull::PullArgs),
+    /// The docs index: each document of Tax Docs with its Drive link, the
+    /// entities that claim it and when the index goes stale.
+    #[command(subcommand)]
+    Docs(docs::DocsCommand),
     /// The tax data root this Drive profile sees: its id, name and files
     /// (tax-data-root/v1). Exit 4 when there is none yet.
     Root {
@@ -129,7 +133,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Pull(args) => {
             let drive = drive::cli()?;
-            let env = pull::Env::today(now());
+            let env = pull::Env::today(now())?;
             let checked = pull::check(&drive, args, &env)?;
             if !args.dry_run {
                 confirm::require_confirmable(
@@ -145,6 +149,30 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             if outcome.exit != 0 {
                 std::process::exit(outcome.exit);
             }
+            Ok(())
+        }
+        Command::Docs(docs::DocsCommand::Index(args)) => {
+            let drive = drive::cli()?;
+            let profile = drive.profile(args.profile.as_deref())?;
+            if !args.dry_run {
+                confirm::require_confirmable(
+                    args.force,
+                    cli.common.interactive(),
+                    "writing the docs index",
+                )?;
+            }
+            let gdrv = gdrv::Gdrv::locate()?;
+            let force = args.force;
+            let mut ask = |prompt: &str| confirm::confirm(force, prompt);
+            let v = docs::index(&drive, &gdrv, &profile, args, now(), &mut ask)?;
+            output::emit(cli.common.json, docs::INDEX_SCHEMA, v, docs::render_index);
+            Ok(())
+        }
+        Command::Docs(docs::DocsCommand::Status { profile }) => {
+            let drive = drive::cli()?;
+            let profile = drive.profile(profile.as_deref())?;
+            let v = docs::status(&drive, &profile, now())?;
+            output::emit(cli.common.json, docs::STATUS_SCHEMA, v, docs::render_status);
             Ok(())
         }
         Command::Root { profile } => {
