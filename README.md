@@ -117,11 +117,13 @@ once.
 taxc pull --profile <NAME> --dry-run       # each capture and its commands; nothing runs
 taxc pull --profile <NAME>                 # run them and write what they answer
 taxc pull --profile <NAME> --only trades --provider <CLI> --year 2025
+taxc pull --profile <NAME> --include-inactive   # closed accounts' CLIs too
 ```
 
 A pull runs the provider CLIs that `entities.json` links (`source_cli`, read
 as `source_profile`) and writes each answer into the data root where
-tax-engine reads it:
+tax-engine reads it. A CLI whose entities are all winding down or closed is
+skipped unless `--include-inactive` or `--provider <CLI>` names it.
 
 | Section | File | Envelope |
 |---|---|---|
@@ -147,17 +149,29 @@ Each capture reports a status, and the run's record goes to
 | `needs-login` | The CLI exited 3: sign it in (`<cli> auth login`) | 3 |
 | `keychain-dialog` | The CLI exited 3, `key_not_read`: answer its dialog with Always Allow, once | 3 |
 | `provider-down` | It exited 5 or another code | 5 |
+| `write-failed` | Read, but Drive did not take the write; the stored capture is as it was | 5 |
 | `no-answer` | It did not answer in time and was stopped | 5 |
 | `not-published` | It exited 4: nothing published yet | 4 |
 | `needs-profile`, `not-installed`, `other-login`, `error` | Fix what the note says | 1 |
 | `held-back` | Not run: the same CLI already asked for a person in this pull | 1 |
 | `skipped` | Not asked for (`--only`, `--provider`), or its entities are inactive | 0 |
 
-The pull ends with the most pressing exit of its captures, after printing
-the whole report. taxc never signs a provider in and never runs a CLI again
+With `--json` the report is `tax-collector-pull/v1`: `profile`, `root`,
+`year`, `as_of`, `dry_run`, `counts` (captures by status), `status_written`
+(whether `collector-status.json` took the record), `unlinked` (a
+`--provider` no entity links) and `captures`, one row each with `section`,
+`provider`, `profile`, `entity_status`, `path`, `commands`, `runs`,
+`status`, `note` and `written`. `collector-status.json`
+(`tax-collector-status/v1`) holds the same rows. The pull ends with the most
+pressing exit of its captures, and the report is printed on stdout whatever
+the exit; the `{"error": …}` document is only for a pull that did not run
+(a bad argument, no data root, another pull running). taxc never signs a provider in and never runs a CLI again
 in the same pull after it asked for a person: each run of a CLI waiting on
 the Keychain raises another dialog. A pull that writes asks first; without a
-terminal it needs `--force`.
+terminal it needs `--force`, settled before anything is read, so a pull that
+would have nothing to write is exit 6 without it too. One pull runs at a
+time on a Mac: a second is refused (`pull_running`), not queued. Each
+capture is written as soon as it is read.
 
 ## Output and exit codes
 

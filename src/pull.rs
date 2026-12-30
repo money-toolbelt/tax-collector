@@ -40,6 +40,10 @@ use crate::root::Root;
 pub const SCHEMA: &str = "tax-collector-pull";
 /// `collector-status.json` in the data root.
 pub const STATUS_SCHEMA: &str = "tax-collector-status/v1";
+/// Read, but the data root did not take the write.
+pub const STATUS_WRITE_FAILED: &str = "write-failed";
+/// Another pull holds the lock.
+pub const PULL_RUNNING: pk_cli_core::Reason = pk_cli_core::Reason::Provider("pull_running");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum Section {
@@ -108,6 +112,8 @@ pub struct Env {
     pub now: i64,
     /// Where the provider CLIs are, instead of `PATH` (tests).
     pub bin_dir: Option<std::path::PathBuf>,
+    /// Where the lock that keeps to one pull at a time lives.
+    pub lock_dir: Option<std::path::PathBuf>,
 }
 
 impl Env {
@@ -116,6 +122,7 @@ impl Env {
             as_of: pk_cli_core::dates::fmt_iso(pk_cli_core::dates::civil_from_unix_local(now)),
             now,
             bin_dir: None,
+            lock_dir: crate::root::lock_dir().ok(),
         }
     }
 }
@@ -347,6 +354,7 @@ pub fn run(
         "unlinked": unlinked,
         "captures": [],
         "counts": {},
+        "status_written": false,
     });
     if args.dry_run {
         dto["captures"] = json!(rows);
@@ -366,14 +374,26 @@ pub fn run(
         root.folder.name
     ))?;
 
+    // One pull at a time on this Mac: a second would run the same CLIs again
+    // (and raise their dialogs again) and write over the first one's files.
+    let _running = match &env.lock_dir {
+        Some(dir) => Some(pull_lock(dir)?),
+        None => None,
+    };
     let mut held = HeldBack::default();
-    let mut writes: Vec<(String, String)> = Vec::new();
     for (c, row) in planned.iter().zip(rows.iter_mut()) {
         if !c.gate.runs() {
             row["status"] = json!(provider::STATUS_SKIPPED);
             continue;
         }
-        let stored = read_json(&root, &c.rel)?;
+        let stored = match read_stored(&root, &c.rel) {
+            Ok(stored) => stored,
+            Err(f) => {
+                row["status"] = json!(f.status);
+                row["note"] = json!(f.note);
+                continue;
+            }
+        };
         if let Some(why) = other_login(&entities, &c.cli, &c.profile, stored.as_ref()) {
             row["status"] = json!(provider::STATUS_OTHER_LOGIN);
             row["note"] = json!(why);
@@ -390,13 +410,26 @@ pub fn run(
         });
         match result {
             Ok(Captured { snapshot, note }) => {
-                row["status"] = json!(provider::STATUS_OK);
-                row["note"] = json!(match &c.gate {
+                let note = match &c.gate {
                     Gate::Forced(..) => format!("{}; {note}", gate_note(&c.gate)),
                     _ => note,
-                });
-                writes.push((c.rel.clone(), pretty(&snapshot)?));
-                row["written"] = json!(true);
+                };
+                // Written as soon as it is read: a Drive failure costs this
+                // capture, not the run's others.
+                match pretty(&snapshot).and_then(|text| root.write(&c.rel, &text)) {
+                    Ok(()) => {
+                        row["status"] = json!(provider::STATUS_OK);
+                        row["note"] = json!(note);
+                        row["written"] = json!(true);
+                    }
+                    Err(e) => {
+                        row["status"] = json!(STATUS_WRITE_FAILED);
+                        row["note"] = json!(format!(
+                            "read, but the data root did not take it: {e}; the stored capture \
+                             is as it was"
+                        ));
+                    }
+                }
             }
             Err(f) => {
                 row["status"] = json!(f.status);
@@ -405,11 +438,6 @@ pub fn run(
         }
     }
 
-    let batch: Vec<(&str, &[u8])> = writes
-        .iter()
-        .map(|(rel, text)| (rel.as_str(), text.as_bytes()))
-        .collect();
-    root.write_many(&batch)?;
     dto["counts"] = counts(&rows);
     dto["captures"] = json!(rows);
     let record = json!({
@@ -423,8 +451,15 @@ pub fn run(
             "status": r["status"], "note": r["note"], "written": r["written"],
         })).collect::<Vec<_>>(),
     });
-    root.write(layout::STATUS_FILE, &pretty(&record)?)?;
-    let exit = exit_code(&rows);
+    let recorded = pretty(&record).and_then(|text| root.write(layout::STATUS_FILE, &text));
+    dto["status_written"] = json!(recorded.is_ok());
+    if let Err(e) = &recorded {
+        dto["status_error"] = json!(e.to_string());
+    }
+    let exit = match exit_code(&rows) {
+        0 if recorded.is_err() => 5,
+        code => code,
+    };
     Ok(Outcome { dto, exit })
 }
 
@@ -454,7 +489,8 @@ fn counts(rows: &[Value]) -> Value {
 
 /// The exit a pull ends with, by the most pressing status among its
 /// captures: 3 when a person must sign in or answer a dialog, 5 when a
-/// provider was down or did not answer, 1 for any other failure, 4 when a
+/// provider was down or did not answer or Drive did not take a write, 1 for
+/// any other failure, 4 when a
 /// provider has published nothing yet, else 0.
 fn exit_code(rows: &[Value]) -> i32 {
     let has = |statuses: &[&str]| {
@@ -463,7 +499,11 @@ fn exit_code(rows: &[Value]) -> i32 {
     };
     if has(&[provider::STATUS_NEEDS_LOGIN, provider::STATUS_KEYCHAIN]) {
         3
-    } else if has(&[provider::STATUS_PROVIDER_DOWN, provider::STATUS_NO_ANSWER]) {
+    } else if has(&[
+        provider::STATUS_PROVIDER_DOWN,
+        provider::STATUS_NO_ANSWER,
+        STATUS_WRITE_FAILED,
+    ]) {
         5
     } else if has(&[
         provider::STATUS_ERROR,
@@ -493,10 +533,50 @@ fn load_entities(root: &Root) -> Result<Vec<Entity>, CliError> {
         .map_err(|e| CliError::Other(format!("the data root's {}", e)))
 }
 
-fn read_json(root: &Root, rel: &str) -> Result<Option<Value>, CliError> {
-    Ok(root
-        .read(rel)?
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok()))
+/// The capture stored at `rel`. One that is there and does not read as a
+/// JSON object is a failure of that capture: it is left as it is, never
+/// written over unseen. A data root that does not answer is too.
+fn read_stored(root: &Root, rel: &str) -> Result<Option<Value>, Failure> {
+    let text = root.read(rel).map_err(|e| {
+        Failure::new(
+            provider::STATUS_ERROR,
+            format!("the stored capture could not be read: {e}; nothing was run"),
+        )
+    })?;
+    let Some(text) = text else { return Ok(None) };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) if v.is_object() => Ok(Some(v)),
+        _ => Err(Failure::new(
+            provider::STATUS_ERROR,
+            format!(
+                "the stored {rel} does not read as a capture, so it is left as it is and \
+                 nothing was run; put it right or move it away"
+            ),
+        )),
+    }
+}
+
+/// The lock held for a whole pull: a second pull is refused, not queued.
+fn pull_lock(dir: &std::path::Path) -> Result<std::fs::File, CliError> {
+    std::fs::create_dir_all(dir).map_err(|e| CliError::Other(format!("{}: {e}", dir.display())))?;
+    let path = dir.join("pull.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| CliError::Other(format!("{}: {e}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(CliError::Other(
+            "another taxc pull is running on this Mac; nothing was run".into(),
+        )
+        .because(PULL_RUNNING)
+        .with_remedy("let it finish; its report is in collector-status.json")),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(CliError::Other(format!("locking {}: {e}", path.display())))
+        }
+    }
 }
 
 /// Why the capture at this path is not replaced: it holds another login's.
@@ -1137,6 +1217,7 @@ mod tests {
                 as_of: as_of.into(),
                 now: 1_767_225_600,
                 bin_dir: Some(self.bins.path().to_path_buf()),
+                lock_dir: Some(self.h.tmp.path().to_path_buf()),
             };
             let cli = self.h.cli();
             let checked = check(&cli, args, &env).unwrap();
@@ -1480,6 +1561,7 @@ mod tests {
             as_of: "2026-03-15".into(),
             now: 0,
             bin_dir: None,
+            lock_dir: None,
         };
         let unknown = PullArgs {
             profile: Some(PROFILE.into()),
@@ -1508,6 +1590,7 @@ mod tests {
             as_of: "2026-03-15".into(),
             now: 0,
             bin_dir: None,
+            lock_dir: None,
         };
         let args = PullArgs {
             profile: Some(PROFILE.into()),
@@ -1518,5 +1601,58 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.exit_code(), 4);
+    }
+
+    #[test]
+    fn a_stored_capture_that_does_not_read_is_left_and_not_run() {
+        let w = World::new(&[entity("e1", ALL, Some("main"), "active")]);
+        w.cli(ALL, Some("main"), "2026-03-15");
+        let rel = income::rel(YEAR, ALL);
+        w.root().write(&rel, "{ torn").unwrap();
+        let o = w.pull("2026-03-15");
+        assert_eq!(row(&o, "income", ALL)["status"], "error");
+        assert_eq!(row(&o, "positions", ALL)["status"], "ok");
+        assert_eq!(w.root().read(&rel).unwrap().as_deref(), Some("{ torn"));
+        assert_eq!(o.exit, 1);
+    }
+
+    #[test]
+    fn a_second_pull_is_refused_while_one_runs() {
+        let w = World::new(&[entity("e1", ALL, Some("main"), "active")]);
+        w.cli(ALL, Some("main"), "2026-03-15");
+        let held = pull_lock(w.h.tmp.path()).unwrap();
+        let env = Env {
+            as_of: "2026-03-15".into(),
+            now: 0,
+            bin_dir: Some(w.bins.path().to_path_buf()),
+            lock_dir: Some(w.h.tmp.path().to_path_buf()),
+        };
+        let args = PullArgs {
+            profile: Some(PROFILE.into()),
+            ..Default::default()
+        };
+        let cli = w.h.cli();
+        let checked = check(&cli, &args, &env).unwrap();
+        let err = run(&cli, &checked, &args, &env, &mut |_: &str| Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(err.reason(), Some(PULL_RUNNING));
+        assert!(w.calls(ALL).is_empty());
+        drop(held);
+        assert_eq!(w.pull("2026-03-15").exit, 0);
+    }
+
+    #[test]
+    fn the_report_says_the_status_record_was_written() {
+        let w = World::new(&[entity("e1", ALL, Some("main"), "active")]);
+        w.cli(ALL, Some("main"), "2026-03-15");
+        let o = w.pull("2026-03-15");
+        assert_eq!(o.dto["status_written"], true);
+        assert!(statuses(&o).iter().all(|(_, _, s)| s == "ok"));
+        assert!(o.dto["captures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["written"] == true));
     }
 }
