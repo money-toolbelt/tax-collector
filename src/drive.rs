@@ -162,6 +162,43 @@ mod tests {
     }
 
     #[test]
+    fn a_web_clients_json_is_refused_and_nothing_is_stored() {
+        let h = Harness::new();
+        let secret = format!("GOCSPX-{}", "w".repeat(20));
+        let web = serde_json::json!({"web": {
+            "client_id": "example.apps.googleusercontent.com",
+            "client_secret": secret,
+        }});
+        let client = h.tmp.path().join("web.json");
+        std::fs::write(&client, web.to_string()).unwrap();
+        let err = h
+            .cli()
+            .run(
+                &DriveCommand::Client(ClientCommand::Import {
+                    file: Some(client),
+                    stdin: false,
+                    from_profile: None,
+                    from_cli: None,
+                    cli_profile: None,
+                    overwrite: false,
+                }),
+                Some(PROFILE),
+                true,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            !err.to_string().contains(&secret),
+            "the secret is in the error"
+        );
+        assert!(h.cli().profiles().get(&name()).unwrap().is_none());
+        let vault = h.tmp.path().join("vault");
+        let sealed = std::fs::read_dir(&vault).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(sealed, 0, "something was sealed in the vault");
+    }
+
+    #[test]
     fn drive_commands_need_a_profile() {
         let h = Harness::new();
         let err = h

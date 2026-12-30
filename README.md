@@ -29,12 +29,18 @@ taxc drive login --profile <NAME>
 taxc drive status --profile <NAME>
 ```
 
-Every Drive command needs `--profile <NAME>`. There is no default profile and
-no environment variable for one. A profile is one Google account.
+Every Drive command that acts on an account needs `--profile <NAME>`; only
+`drive profiles list` and `drive profiles remove <NAME>` take none. There is
+no default profile and no environment variable for one. A profile is one
+Google account.
 
-The client and the tokens are sealed in taxc's vault (`~/.config/taxc/vault/`),
-whose key is one Keychain item (`piekstra.taxc`). taxc never prints them, and
-never takes them from argv or a plain file. Each newly built taxc asks the
+`client import` takes the client JSON from stdin (preferred), from a file
+(`--file`), or from another profile or family CLI that holds it
+(`--from-profile`, `--from-cli`). A file you pass stays on disk: delete it
+once the import succeeds. The client and the tokens are sealed in taxc's vault
+(`~/.config/taxc/vault/`), whose key is one Keychain item (`piekstra.taxc`).
+taxc never prints them, never takes them from argv, and never writes them in
+the clear. Each newly built taxc asks the
 Keychain once: answer **Always Allow**. A run with no terminal waits 60 seconds
 for that dialog (`TAXC_KEYCHAIN_WAIT`), then exits 3 with reason
 `key_not_read`. Do not run it again at once: every run raises another dialog.

@@ -94,36 +94,6 @@ fn client_import_needs_one_source() {
 }
 
 #[test]
-fn a_client_that_is_not_a_desktop_clients_json_is_refused_without_being_printed() {
-    // The bytes on stdin are refused before anything is stored, and never
-    // reach stdout or stderr.
-    let secret = format!("GOCSPX-{}", "x".repeat(20));
-    let body = format!("{{\"web\":{{\"client_id\":\"a.apps.googleusercontent.com\",\"client_secret\":\"{secret}\"}}}}");
-    let (mut cmd, _home) = taxc();
-    let out = cmd
-        .args([
-            "--json",
-            "drive",
-            "client",
-            "import",
-            "--profile",
-            "household",
-            "--stdin",
-        ])
-        .write_stdin(body)
-        .assert()
-        .failure();
-    let o = out.get_output();
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    assert!(!all.contains(&secret), "the secret was printed");
-    assert_ne!(o.status.code(), Some(0));
-}
-
-#[test]
 fn profiles_list_reads_no_keychain() {
     let (mut cmd, _home) = taxc();
     let out = cmd

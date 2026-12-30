@@ -43,7 +43,7 @@ struct Cli {
 enum Command {
     /// taxc's own Google Drive sign-in, with the `drive.file` scope only:
     /// `client import --stdin`, `login`, `status`, `logout`, `profiles`.
-    /// Every one needs `--profile <NAME>`.
+    /// Every one that acts on an account needs `--profile <NAME>`.
     Drive(DriveArgs),
     /// Machine-readable capability discovery (cli-info/v1).
     Info,
