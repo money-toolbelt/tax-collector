@@ -54,10 +54,19 @@ pub struct MigrateArgs {
     pub force: bool,
 }
 
-/// The arguments checked before anything is read: the profile (by
-/// `cli`'s rules: required, one that exists) and the source address.
+/// The arguments checked before anything is read: the source address (a
+/// bare folder: the layout is read from the predecessor's top level) and the
+/// profile (by `cli`'s rules: required, one that exists).
 pub fn check(cli: &DriveCli, args: &MigrateArgs) -> Result<(ProfileName, Address), CliError> {
     let from = Address::parse(&args.from)?;
+    if !from.path.is_empty() {
+        return Err(CliError::Usage(format!(
+            "`{}` names a path below a folder; --from takes the predecessor's data root \
+             itself, gdrive:<profile>/<folder id>",
+            args.from
+        ))
+        .with_remedy("`gdrv stat <address>` gives a folder's own id"));
+    }
     let profile = cli.profile(args.profile.as_deref())?;
     Ok((profile, from))
 }
@@ -80,14 +89,26 @@ impl Fate {
     }
 }
 
+/// The run's clock and where its lock lives.
+pub struct Env<'a> {
+    pub now: i64,
+    pub lock_dir: &'a std::path::Path,
+}
+
+/// Asked once the plan is known and before anything is made or written,
+/// with the sentence a person would confirm.
+pub type Confirm<'a> = &'a mut dyn FnMut(&str) -> Result<(), CliError>;
+
 pub fn run(
     cli: &DriveCli,
     gdrv: &Gdrv,
     profile: &ProfileName,
     from: &Address,
     args: &MigrateArgs,
-    now: i64,
+    env: &Env<'_>,
+    confirm: Confirm<'_>,
 ) -> Result<Value, CliError> {
+    let now = env.now;
     cli.require_configured(profile)?;
     let items = gdrv.list_tree(from)?;
 
@@ -117,18 +138,29 @@ pub fn run(
         }
     }
 
-    // What the data root holds now.
-    let existing = if args.dry_run {
-        match root::find(cli, profile)? {
-            Found::One(folder) => Some(Root::at(cli, profile, folder)?),
-            Found::None => None,
-        }
-    } else {
-        Some(Root::open_or_make(cli, profile)?.0)
+    // What the data root holds now. Nothing is made yet.
+    let existing = match root::find(cli, profile)? {
+        Found::One(folder) => Some(Root::at(cli, profile, folder)?),
+        Found::None => None,
     };
     let held: BTreeMap<String, Option<String>> = match &existing {
         Some(root) => root.list("")?.into_iter().map(|e| (e.rel, e.md5)).collect(),
         None => BTreeMap::new(),
+    };
+    // The settings are the owner's once written; one that does not read
+    // stops the run here, before anything is written.
+    let settings: Option<Value> = match &existing {
+        Some(root) => match root.read(layout::SETTINGS_FILE)? {
+            Some(text) => Some(serde_json::from_str(&text).map_err(|e| {
+                CliError::Other(format!(
+                    "{} in the data root is not JSON: {e}; nothing was written",
+                    layout::SETTINGS_FILE
+                ))
+                .with_remedy("put it right in Drive, or move it away to have taxc write a new one")
+            })?),
+            None => None,
+        },
+        None => None,
     };
     let fates: Vec<(&Item, Fate)> = state
         .iter()
@@ -166,38 +198,69 @@ pub fn run(
         "from": from.to_string(),
         "dry_run": args.dry_run,
         "root": existing.as_ref().map(|r| json!({"id": r.folder.id, "name": r.folder.name})),
+        "root_made": false,
         "state_files": fates.len(),
         "new": count(Fate::New),
         "unchanged": count(Fate::Unchanged),
         "differs": count(Fate::Differs),
         "documents": documents,
+        "would_write": to_copy.len(),
+        "copied": 0,
+        "uploaded": 0,
+        "unverified": [],
+        "settings_written": false,
+        "docs_index": null,
         "skipped": skipped,
         "files": files,
     });
     if args.dry_run {
-        out["would_write"] = json!(to_copy.len());
         return Ok(out);
     }
-    let root = existing.expect("made above unless a dry run");
 
-    // Read what is to be copied, a few at a time, and check each against the
-    // md5 the listing named.
+    let replaced = to_copy.len() - count(Fate::New);
+    let mut ask = format!(
+        "Copy {} new file(s) from {from} into the tax data root of Drive profile `{profile}`",
+        count(Fate::New)
+    );
+    if replaced > 0 {
+        ask.push_str(&format!(", replacing {replaced} it holds with other bytes"));
+    }
+    if existing.is_none() {
+        ask.push_str(", in a new folder");
+    }
+    ask.push_str(", and write its docs index?");
+    confirm(&ask)?;
+
+    let (root, made) = match existing {
+        Some(root) => (root, false),
+        None => {
+            let (root, made) = Root::open_or_make(cli, profile, env.lock_dir)?;
+            if !made {
+                return Err(CliError::Other(
+                    "a data root appeared while this run was planning; nothing was written".into(),
+                )
+                .with_remedy("run it again to plan against that one"));
+            }
+            (root, made)
+        }
+    };
+    out["root"] = json!({"id": root.folder.id, "name": root.folder.name});
+    out["root_made"] = json!(made);
+
+    // Read what is to be copied, a few at a time, each checked against the
+    // listing's md5 before anything is written.
     let read = read_all(gdrv, from, &to_copy)?;
+    let unverified: Vec<&str> = read
+        .iter()
+        .filter(|r| !r.verified)
+        .map(|r| r.path.as_str())
+        .collect();
     let batch: Vec<(&str, &[u8])> = read
         .iter()
-        .map(|(rel, text)| (rel.as_str(), text.as_bytes()))
+        .map(|r| (r.path.as_str(), r.content.as_bytes()))
         .collect();
     let sent = root.write_many(&batch)?;
 
-    // The settings: written once, from then on the owner's.
-    let settings_text = root.read(layout::SETTINGS_FILE)?;
-    let settings: Option<Value> = match &settings_text {
-        Some(text) => Some(serde_json::from_str(text).map_err(|e| {
-            CliError::Other(format!("{} is not JSON: {e}", layout::SETTINGS_FILE))
-                .with_remedy("put it right in Drive, or move it away to have taxc write a new one")
-        })?),
-        None => None,
-    };
     if settings.is_none() {
         let fresh = json!({
             "schema": layout::SETTINGS_SCHEMA,
@@ -220,6 +283,7 @@ pub fn run(
         "migrated_at": pk_cli_core::dates::fmt_rfc3339(now),
         "from": from.to_string(),
         "copied": read.len(),
+        "unverified": unverified,
         "unchanged": count(Fate::Unchanged),
         "left_differing": if args.update { 0 } else { count(Fate::Differs) },
         "documents_indexed": documents,
@@ -228,6 +292,7 @@ pub fn run(
 
     out["copied"] = json!(read.len());
     out["uploaded"] = json!(sent);
+    out["unverified"] = json!(unverified);
     out["settings_written"] = json!(settings.is_none());
     out["docs_index"] = json!({
         "count": index["count"],
@@ -237,16 +302,20 @@ pub fn run(
     Ok(out)
 }
 
+/// One file read for the copy.
+struct Read {
+    path: String,
+    content: String,
+    /// Its md5 matched the listing's; `false` when the listing had none.
+    verified: bool,
+}
+
 /// Each item's text, read through gdrv at most [`READERS`] at a time. The
 /// first failure stops the copy before anything is written.
-fn read_all(
-    gdrv: &Gdrv,
-    from: &Address,
-    items: &[&Item],
-) -> Result<Vec<(String, String)>, CliError> {
+fn read_all(gdrv: &Gdrv, from: &Address, items: &[&Item]) -> Result<Vec<Read>, CliError> {
     let mut out = Vec::with_capacity(items.len());
     for chunk in items.chunks(READERS) {
-        let results: Vec<Result<(String, String), CliError>> = std::thread::scope(|s| {
+        let results: Vec<Result<Read, CliError>> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|item| s.spawn(move || read_one(gdrv, from, item)))
@@ -266,18 +335,26 @@ fn read_all(
     Ok(out)
 }
 
-fn read_one(gdrv: &Gdrv, from: &Address, item: &Item) -> Result<(String, String), CliError> {
+/// One file's text, its md5 computed here from the bytes about to be
+/// written and checked against the listing's.
+fn read_one(gdrv: &Gdrv, from: &Address, item: &Item) -> Result<Read, CliError> {
     let text = gdrv.cat(from, &item.id)?;
-    if let (Some(listed), Some(read)) = (&item.md5, &text.md5) {
-        if listed != read {
+    let actual = format!("{:x}", md5::compute(text.content.as_bytes()));
+    for named in [&item.md5, &text.md5].into_iter().flatten() {
+        if !named.eq_ignore_ascii_case(&actual) {
             return Err(CliError::Upstream(format!(
-                "{} changed while it was being copied; nothing was written",
+                "{} read back with other bytes than the listing names (it may have changed \
+                 while it was being copied); nothing was written",
                 item.path
             ))
             .with_remedy("run the migration again"));
         }
     }
-    Ok((item.path.clone(), text.content))
+    Ok(Read {
+        path: item.path.clone(),
+        content: text.content,
+        verified: item.md5.is_some(),
+    })
 }
 
 fn pretty(v: &Value) -> Result<String, CliError> {
@@ -361,10 +438,30 @@ mod tests {
         }
     }
 
-    fn migrate(h: &Harness, g: &FakeGdrv, dry_run: bool, update: bool) -> Value {
+    fn attempt(h: &Harness, g: &FakeGdrv, dry_run: bool, update: bool) -> Result<Value, CliError> {
         let a = args(dry_run, update);
         let (profile, from) = check(&h.cli(), &a).unwrap();
-        run(&h.cli(), &g.gdrv, &profile, &from, &a, NOW).unwrap()
+        let mut yes = |_: &str| Ok(());
+        run(
+            &h.cli(),
+            &g.gdrv,
+            &profile,
+            &from,
+            &a,
+            &Env {
+                now: NOW,
+                lock_dir: h.tmp.path(),
+            },
+            &mut yes,
+        )
+    }
+
+    fn migrate(h: &Harness, g: &FakeGdrv, dry_run: bool, update: bool) -> Value {
+        attempt(h, g, dry_run, update).unwrap()
+    }
+
+    fn profile() -> ProfileName {
+        ProfileName::parse(PROFILE).unwrap()
     }
 
     /// An invented predecessor tree: state, notes, documents, a report.
@@ -524,7 +621,19 @@ mod tests {
         g.fail(3, "key_not_read");
         let a = args(false, false);
         let (profile, from) = check(&h.cli(), &a).unwrap();
-        let err = run(&h.cli(), &g.gdrv, &profile, &from, &a, NOW).unwrap_err();
+        let err = run(
+            &h.cli(),
+            &g.gdrv,
+            &profile,
+            &from,
+            &a,
+            &Env {
+                now: NOW,
+                lock_dir: h.tmp.path(),
+            },
+            &mut |_: &str| Ok(()),
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), 3);
         assert_eq!(g.calls().len(), 1);
         assert!(matches!(
@@ -537,9 +646,11 @@ mod tests {
     fn a_bad_source_or_profile_is_refused_before_anything_runs() {
         let h = Harness::new();
         h.signed_in();
-        let mut a = args(true, false);
-        a.from = "Tax Docs".into();
-        assert_eq!(check(&h.cli(), &a).unwrap_err().exit_code(), 2);
+        for from in ["Tax Docs", "gdrive:owner/folderSource1/2025"] {
+            let mut a = args(true, false);
+            a.from = from.into();
+            assert_eq!(check(&h.cli(), &a).unwrap_err().exit_code(), 2, "{from}");
+        }
         for profile in [None, Some("Bad Name"), Some("nobody")] {
             let mut a = args(true, false);
             a.profile = profile.map(str::to_string);
@@ -549,5 +660,155 @@ mod tests {
                 "{profile:?}"
             );
         }
+    }
+
+    /// The state files in the data root, if there is one.
+    fn held(h: &Harness) -> Vec<String> {
+        match root::find(&h.cli(), &profile()).unwrap() {
+            Found::None => Vec::new(),
+            Found::One(_) => state_paths(h),
+        }
+    }
+
+    #[test]
+    fn a_file_that_reads_back_with_other_bytes_stops_the_run_before_any_write() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let id = g.file("facts.json", "{\"schema\":\"tax-facts/v1\"}\n");
+        // gdrv serves other bytes than the listing's md5 names, and says
+        // nothing of its own md5.
+        g.serve(&id, "{\"schema\":\"tax-facts/v1\",\"cut", None, "utf-8");
+        let err = attempt(&h, &g, false, false).unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert!(err.to_string().contains("facts.json"));
+        assert!(held(&h).is_empty(), "{:?}", held(&h));
+    }
+
+    #[test]
+    fn a_file_gdrv_does_not_give_as_text_stops_the_run() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let id = g.file("facts.json", "{}");
+        g.serve(&id, "e30=", None, "base64");
+        let err = attempt(&h, &g, false, false).unwrap_err();
+        assert_eq!(err.exit_code(), 1, "{err}");
+        assert!(held(&h).is_empty());
+    }
+
+    #[test]
+    fn a_file_the_listing_gives_no_md5_for_is_copied_and_named_unverified() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        let id = g.file("entities.json", "{}");
+        g.set(&id, "md5", Value::Null);
+        let v = migrate(&h, &g, false, false);
+        assert_eq!(v["copied"], 1);
+        assert_eq!(v["unverified"], json!(["entities.json"]));
+    }
+
+    #[test]
+    fn shared_and_unsafe_paths_are_skipped_not_copied() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        g.file("entities.json", "{}");
+        g.file("facts.json", "{\"a\":1}");
+        g.file("facts.json", "{\"a\":2}");
+        g.file("../outside.json", "{}");
+        let v = migrate(&h, &g, false, false);
+        let skipped: Vec<&str> = v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(skipped, vec!["facts.json", "facts.json", "../outside.json"]);
+        assert_eq!(v["copied"], 1);
+        assert!(!state_paths(&h)
+            .iter()
+            .any(|p| p.contains("facts") || p.contains("outside")));
+    }
+
+    #[test]
+    fn a_listing_that_is_not_whole_is_refused() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        g.listing_mode("bytes");
+        let err = attempt(&h, &g, true, false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("whole"), "{err}");
+    }
+
+    #[test]
+    fn settings_that_do_not_read_stop_the_run_before_any_copy() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        g.file("entities.json", "{}");
+        migrate(&h, &g, false, false);
+        let root = Root::open(&h.cli(), &profile()).unwrap();
+        root.write(layout::SETTINGS_FILE, "{ not json").unwrap();
+        g.file("facts.json", "{}");
+        for dry_run in [true, false] {
+            let err = attempt(&h, &g, dry_run, false).unwrap_err();
+            assert!(err.to_string().contains("collector.json"), "{err}");
+        }
+        assert!(!state_paths(&h).contains(&"facts.json".to_string()));
+    }
+
+    #[test]
+    fn the_question_names_the_plan_and_a_no_writes_nothing() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let a = args(false, false);
+        let (profile, from) = check(&h.cli(), &a).unwrap();
+        let mut asked = Vec::new();
+        let mut no = |q: &str| {
+            asked.push(q.to_string());
+            Err(CliError::ConfirmationRequired("cancelled".into()))
+        };
+        let err = run(
+            &h.cli(),
+            &g.gdrv,
+            &profile,
+            &from,
+            &a,
+            &Env {
+                now: NOW,
+                lock_dir: h.tmp.path(),
+            },
+            &mut no,
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 6);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("Copy 4 new file(s)"), "{}", asked[0]);
+        assert!(asked[0].contains("in a new folder"), "{}", asked[0]);
+        assert!(matches!(
+            root::find(&h.cli(), &profile).unwrap(),
+            Found::None
+        ));
+    }
+
+    #[test]
+    fn a_dry_run_and_a_run_print_the_same_keys() {
+        let h = Harness::new();
+        h.signed_in();
+        let g = FakeGdrv::new();
+        tree(&g);
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let dry = migrate(&h, &g, true, false);
+        let real = migrate(&h, &g, false, false);
+        assert_eq!(keys(&dry), keys(&real));
+        assert_eq!(real["root_made"], true);
     }
 }

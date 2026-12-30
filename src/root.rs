@@ -51,7 +51,7 @@ pub fn find(cli: &DriveCli, profile: &ProfileName) -> Result<Found, CliError> {
         .because(SEVERAL_ROOTS)
         .with_remedy(
             "keep one: move the others to the Drive trash, or remove their `taxWorkspace` \
-             property, then run `taxc doctor`",
+             property; `taxc root --profile <NAME>` then names the one left",
         )),
     }
 }
@@ -78,12 +78,35 @@ impl Root {
     }
 
     /// The data root, made when there is none. `made` says which.
-    pub fn open_or_make(cli: &DriveCli, profile: &ProfileName) -> Result<(Root, bool), CliError> {
+    ///
+    /// Two taxc runs on this Mac making it at once would make two: the look
+    /// and the make hold a lock file beside taxc's config. Once made, the
+    /// mark is looked for again, and a second root (one made elsewhere at
+    /// the same moment) stops the run before anything is written to either.
+    pub fn open_or_make(
+        cli: &DriveCli,
+        profile: &ProfileName,
+        lock_dir: &std::path::Path,
+    ) -> Result<(Root, bool), CliError> {
+        let _lock = make_lock(lock_dir)?;
         match find(cli, profile)? {
             Found::One(folder) => Ok((Root::at(cli, profile, folder)?, false)),
             Found::None => {
-                let folder = cli.make_marked_folder(profile, NEW_ROOT_NAME, &mark())?;
-                Ok((Root::at(cli, profile, folder)?, true))
+                let made = cli.make_marked_folder(profile, NEW_ROOT_NAME, &mark())?;
+                match find(cli, profile)? {
+                    Found::One(folder) if folder.id == made.id => {
+                        Ok((Root::at(cli, profile, folder)?, true))
+                    }
+                    // Drive's search has not caught up with the new folder.
+                    Found::None => Ok((Root::at(cli, profile, made)?, true)),
+                    Found::One(other) => Err(CliError::Other(format!(
+                        "a data root (id {}) was made while this run made another (id {}); \
+                         nothing was written",
+                        other.id, made.id
+                    ))
+                    .because(SEVERAL_ROOTS)
+                    .with_remedy("move the empty one to the Drive trash, then run it again")),
+                }
             }
         }
     }
@@ -121,6 +144,30 @@ impl Root {
     pub fn write_many(&self, files: &[(&str, &[u8])]) -> Result<usize, CliError> {
         self.drive.write_many(files)
     }
+}
+
+/// Where the lock lives: taxc's config directory.
+pub fn lock_dir() -> Result<std::path::PathBuf, CliError> {
+    let config = pk_cli_config::ConfigStore::new(crate::drive::BIN).path()?;
+    config
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| CliError::Other("taxc's config path has no directory".into()))
+}
+
+/// The lock held while a data root is looked for and made.
+fn make_lock(dir: &std::path::Path) -> Result<std::fs::File, CliError> {
+    std::fs::create_dir_all(dir).map_err(|e| CliError::Other(format!("{}: {e}", dir.display())))?;
+    let path = dir.join("data-root.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| CliError::Other(format!("{}: {e}", path.display())))?;
+    file.lock()
+        .map_err(|e| CliError::Other(format!("locking {}: {e}", path.display())))?;
+    Ok(file)
 }
 
 /// The DTO of `taxc root`, `tax-data-root/v1`.
@@ -187,7 +234,7 @@ mod tests {
         assert_eq!(err.exit_code(), 4);
         assert_eq!(err.reason(), Some(NO_ROOT));
 
-        let (root, made) = Root::open_or_make(&cli, &profile()).unwrap();
+        let (root, made) = Root::open_or_make(&cli, &profile(), h.tmp.path()).unwrap();
         assert!(made);
         assert_eq!(root.folder.name, NEW_ROOT_NAME);
         assert_eq!(root.folder.parents, vec![MY_DRIVE.to_string()]);
@@ -200,7 +247,7 @@ mod tests {
         );
         root.write("estimates/2026-scenario.json", "{}\n").unwrap();
 
-        let (again, made) = Root::open_or_make(&cli, &profile()).unwrap();
+        let (again, made) = Root::open_or_make(&cli, &profile(), h.tmp.path()).unwrap();
         assert!(!made);
         assert_eq!(again.folder.id, root.folder.id);
         assert_eq!(
@@ -222,7 +269,7 @@ mod tests {
         h.signed_in();
         let cli = h.cli();
         assert_eq!(show(&cli, &profile()).unwrap_err().exit_code(), 4);
-        let (root, _) = Root::open_or_make(&cli, &profile()).unwrap();
+        let (root, _) = Root::open_or_make(&cli, &profile(), h.tmp.path()).unwrap();
         root.write("b.json", "{}").unwrap();
         root.write("a/c.json", "{}").unwrap();
         let v = show(&cli, &profile()).unwrap();
@@ -237,13 +284,15 @@ mod tests {
         let h = Harness::new();
         h.signed_in();
         let cli = h.cli();
-        Root::open_or_make(&cli, &profile()).unwrap();
+        Root::open_or_make(&cli, &profile(), h.tmp.path()).unwrap();
         let second = h.fake.add_folder(MY_DRIVE, "Copy of Tax workspace");
         h.fake.set_property(&second, MARK_KEY, MARK_VALUE);
         let err = Root::open(&cli, &profile()).err().unwrap();
         assert_eq!(err.reason(), Some(SEVERAL_ROOTS));
         assert_eq!(err.exit_code(), 1);
-        let err = Root::open_or_make(&cli, &profile()).err().unwrap();
+        let err = Root::open_or_make(&cli, &profile(), h.tmp.path())
+            .err()
+            .unwrap();
         assert_eq!(err.reason(), Some(SEVERAL_ROOTS));
     }
 

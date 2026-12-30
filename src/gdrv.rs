@@ -97,8 +97,17 @@ pub struct Item {
     pub md5: Option<String>,
 }
 
+/// The listing schema taxc reads.
+const LISTING_SCHEMA: &str = "drive-entry-list/v1";
+
 #[derive(Deserialize)]
 struct Listing {
+    #[serde(default)]
+    schema: String,
+    /// `whole` lists every item, Google's own documents included; `bytes`
+    /// leaves those out.
+    #[serde(default)]
+    listing: String,
     items: Vec<Item>,
 }
 
@@ -148,6 +157,14 @@ impl Gdrv {
         let listing: Listing = serde_json::from_slice(&out).map_err(|e| {
             CliError::Other(format!("`gdrv ls -R {addr}` did not answer a listing: {e}"))
         })?;
+        if listing.schema != LISTING_SCHEMA || listing.listing != "whole" {
+            return Err(CliError::Other(format!(
+                "`gdrv ls -R {addr}` answered `{}` with listing `{}`, not a whole \
+                 `{LISTING_SCHEMA}`; nothing was read further",
+                listing.schema, listing.listing
+            ))
+            .with_remedy("update gdrv, or check that this taxc reads its version"));
+        }
         Ok(listing.items)
     }
 
@@ -288,13 +305,14 @@ esac
             fake
         }
 
-
         fn save(&self) {
+            let listing = std::fs::read_to_string(self.dir.path().join("listing"))
+                .unwrap_or_else(|_| "whole".into());
             let doc = json!({
                 "schema": "drive-entry-list/v1",
                 "location": ADDRESS,
                 "recursive": true,
-                "listing": "whole",
+                "listing": listing,
                 "items": *self.items.borrow(),
             });
             std::fs::write(self.dir.path().join("ls.json"), doc.to_string()).unwrap();
@@ -340,6 +358,35 @@ esac
             id
         }
 
+        /// A listing in another mode than `whole`.
+        pub fn listing_mode(&self, mode: &str) {
+            std::fs::write(self.dir.path().join("listing"), mode).unwrap();
+            self.save();
+        }
+
+        /// Have `cat` of `id` answer `content` (and `md5`, `encoding`)
+        /// instead of what the listing says it holds.
+        pub fn serve(&self, id: &str, content: &str, md5: Option<&str>, encoding: &str) {
+            let mut doc = json!({
+                "schema": "drive-file/v1", "location": format!("{ADDRESS}/{id}"),
+                "size": content.len(), "encoding": encoding, "content": content,
+            });
+            if let Some(m) = md5 {
+                doc["md5"] = json!(m);
+            }
+            std::fs::write(self.dir.path().join("files").join(id), doc.to_string()).unwrap();
+        }
+
+        /// Change a listed item's field.
+        pub fn set(&self, id: &str, field: &str, value: serde_json::Value) {
+            for item in self.items.borrow_mut().iter_mut() {
+                if item["id"] == id {
+                    item[field] = value.clone();
+                }
+            }
+            self.save();
+        }
+
         /// Every later call fails with `code` and this error document.
         pub fn fail(&self, code: i32, reason: &str) {
             std::fs::write(
@@ -360,7 +407,6 @@ esac
                 .map(str::to_string)
                 .collect()
         }
-
     }
 
     /// The md5 of `bytes`, as Drive and gdrv print it.

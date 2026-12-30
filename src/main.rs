@@ -93,17 +93,30 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let drive = drive::cli()?;
             let (profile, from) = migrate::check(&drive, args)?;
             if !args.dry_run {
-                confirm::gate(
-                    &cli.common,
+                // Whether it can ask is settled before anything is read; the
+                // question itself comes once the plan is known.
+                confirm::require_confirmable(
                     args.force,
-                    &format!(
-                        "Copy the state in {from} into the tax data root of Drive profile \
-                         `{profile}`?"
-                    ),
+                    cli.common.interactive(),
+                    "a migration writes to the data root",
                 )?;
             }
             let gdrv = gdrv::Gdrv::locate()?;
-            let v = migrate::run(&drive, &gdrv, &profile, &from, args, now())?;
+            let lock_dir = root::lock_dir()?;
+            let force = args.force;
+            let mut ask = |prompt: &str| confirm::confirm(force, prompt);
+            let v = migrate::run(
+                &drive,
+                &gdrv,
+                &profile,
+                &from,
+                args,
+                &migrate::Env {
+                    now: now(),
+                    lock_dir: &lock_dir,
+                },
+                &mut ask,
+            )?;
             output::emit(cli.common.json, migrate::SCHEMA, v, migrate::render);
             Ok(())
         }

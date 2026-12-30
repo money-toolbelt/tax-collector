@@ -52,7 +52,13 @@ pub fn run(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> std::io::Result<Ran> {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    // Its own process group, so a kill at the deadline reaches whatever it
+    // started too: a grandchild holding the pipes open would otherwise
+    // outlive it and keep this run waiting.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .args(args)
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -68,34 +74,61 @@ pub fn run(
     }
     let mut out = child.stdout.take().expect("piped");
     let mut err = child.stderr.take().expect("piped");
-    let out_reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = out.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = err.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
     let started = Instant::now();
     let (code, timed_out) = loop {
         match child.try_wait()? {
             Some(status) => break (status.code(), false),
             None if started.elapsed() >= timeout => {
-                let _ = child.kill();
+                kill_group(&mut child);
                 let _ = child.wait();
                 break (None, true);
             }
             None => std::thread::sleep(POLL),
         }
     };
+    // Output still open after the child ended belongs to something it left
+    // running: wait a moment for it, never for ever.
+    let drain = if timed_out {
+        DRAIN_AFTER_KILL
+    } else {
+        timeout
+            .saturating_sub(started.elapsed())
+            .max(DRAIN_AFTER_KILL)
+    };
     Ok(Ran {
         code,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
+        stdout: out_rx.recv_timeout(drain).unwrap_or_default(),
+        stderr: err_rx.recv_timeout(DRAIN_AFTER_KILL).unwrap_or_default(),
         timed_out,
     })
+}
+
+/// How long a run waits for output after its child has ended.
+const DRAIN_AFTER_KILL: Duration = Duration::from_secs(2);
+
+/// Kill the child's whole process group, and the child itself.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) with a negative pid signals that process group;
+        // the group is the child's own (process_group(0) above).
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
 }
 
 #[cfg(test)]
@@ -131,6 +164,20 @@ mod tests {
         assert_eq!(ran.stdout, b"in\nout\n");
         assert_eq!(ran.stderr, b"err\n");
         assert!(!ran.timed_out);
+    }
+
+    #[test]
+    fn what_a_hung_child_started_is_killed_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = script(dir.path(), "t", "sleep 30 &\nwait");
+        let started = Instant::now();
+        let ran = run(&bin, &[], None, Duration::from_millis(300)).unwrap();
+        assert!(ran.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

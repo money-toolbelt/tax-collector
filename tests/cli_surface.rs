@@ -79,17 +79,19 @@ fn a_drive_command_without_a_profile_is_a_usage_error() {
         vec!["--json", "drive", "status", "--local"],
         vec!["--json", "drive", "client", "import", "--stdin"],
         vec!["--json", "drive", "login", "--no-browser"],
-        vec!["--json", "migrate", "--from", "gdrive:owner/folderSource1", "--dry-run"],
+        vec![
+            "--json",
+            "migrate",
+            "--from",
+            "gdrive:owner/folderSource1",
+            "--dry-run",
+        ],
         vec!["--json", "root"],
     ] {
         let (mut cmd, _home) = taxc();
         let out = cmd.args(&args).write_stdin("").assert().code(2);
         let v = json_of(&out.get_output().stdout);
         assert_eq!(v["error"]["code"], "usage", "{args:?}");
-        if args.contains(&"Tax Docs") {
-            let message = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(message.contains("not a gdrv folder address"), "{message}");
-        }
     }
 }
 
@@ -121,9 +123,23 @@ fn no_color_is_honoured() {
 #[test]
 fn migrate_checks_its_source_and_profile_before_anything_runs() {
     for args in [
-        vec!["--json", "migrate", "--profile", "household", "--from", "Tax Docs"],
+        vec![
+            "--json",
+            "migrate",
+            "--profile",
+            "household",
+            "--from",
+            "Tax Docs",
+        ],
         vec!["--json", "migrate", "--profile", "household"],
-        vec!["--json", "migrate", "--profile", "nobody", "--from", "gdrive:owner/folderSource1"],
+        vec![
+            "--json",
+            "migrate",
+            "--profile",
+            "nobody",
+            "--from",
+            "gdrive:owner/folderSource1",
+        ],
     ] {
         let (mut cmd, _home) = taxc();
         let out = cmd.args(&args).assert().code(2);

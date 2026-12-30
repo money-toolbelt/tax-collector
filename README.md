@@ -72,7 +72,8 @@ taxc migrate --profile <NAME> --from gdrive:<gdrv profile>/<folder id> --dry-run
 taxc migrate --profile <NAME> --from gdrive:<gdrv profile>/<folder id>
 ```
 
-`--from` is the predecessor's data root as gdrv addresses it. taxc's own
+`--from` is the predecessor's data root as gdrv addresses it: the folder
+itself, never a path below it (`gdrv stat` gives a folder's id). taxc's own
 `drive.file` sign-in cannot see that folder, so taxc reads it through gdrv, the
 family Drive CLI, with gdrv's own sign-in. It runs only gdrv's read commands
 (`ls`, `cat`), so the predecessor's tree is never changed.
@@ -86,12 +87,25 @@ family Drive CLI, with gdrv's own sign-in. It runs only gdrv's read commands
 - **Skipped**: the predecessor's `README.md` marker, its other `exports/`
   reports, and any path that two items share.
 
+Each file is checked before anything is written: the md5 of the bytes read
+must match the listing's, or the run stops (exit 5) with nothing written. A
+file the listing gives no md5 for is copied and named in `unverified`. A
+`collector.json` that does not read stops the run first, in a dry run too.
+
 It can run again at any time. A file whose md5 matches is `unchanged`, and
 its bytes are not read. A file the data root holds with other bytes is
 `differs` and left alone unless `--update` is given. `--dry-run` writes
 nothing. Run after a migration, it is the file-by-file check that the two
-trees match. Without a terminal, a migration that writes needs `--force`
-(exit 6 otherwise).
+trees match. A migration that writes asks first, naming how many files it
+copies and replaces; without a terminal it needs `--force` (exit 6
+otherwise).
+
+`tax-migrate/v1` has the same keys in a dry run and a real one: `new`,
+`unchanged` and `differs` count the state files; `would_write` is how many
+the plan copies; `copied` how many were read and written, and `uploaded` how
+many of those Drive did not already hold (both 0 in a dry run); `root` is
+`null` until there is a data root, and `root_made` says this run made it;
+`docs_index` is `null` in a dry run.
 
 A gdrv failure keeps gdrv's exit code. Exit 3 is gdrv's sign-in or its
 Keychain dialog: answer the dialog, and do not run the migration again at
