@@ -45,6 +45,11 @@ Keychain once: answer **Always Allow**. A run with no terminal waits 60 seconds
 for that dialog (`TAXC_KEYCHAIN_WAIT`), then exits 3 with reason
 `key_not_read`. Do not run it again at once: every run raises another dialog.
 
+`taxc auth key` reads that key and nothing else, and says what macOS did
+(`auth-key/v1`). It is the first command after installing or rebuilding taxc:
+run it at the Mac and answer **Always Allow**. `--no-dialog` exits 3 instead
+of asking when the read would need a person.
+
 ## The data root
 
 The data root is the one Drive folder holding a household's tax state. taxc
@@ -282,8 +287,8 @@ same as not loaded.
 A scheduled run has no terminal, so a Keychain read that needs a person waits
 60 seconds and ends in exit 3. That run's summary says which step stopped,
 and the next run asks again; it does not retry inside a run. After a new
-taxc build, run one pull by hand first so its Keychain dialog can be
-answered with Always Allow.
+taxc build, run `taxc auth key` at the Mac first and answer its dialog with
+Always Allow.
 
 ## Doctor
 

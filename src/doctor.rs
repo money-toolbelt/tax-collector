@@ -120,14 +120,17 @@ fn cli_check(checks: &mut Checks, name: &str, cli: &str, env: &Env<'_>, install:
     }
 }
 
+/// An error's text. A `CliError` with a remedy already ends with it
+/// (`<message> — <remedy>`), so nothing is appended.
+fn with_advice(e: &CliError) -> String {
+    e.to_string()
+}
+
 /// A Drive failure on one check: that check fails, and the rest still run.
 /// What the error advises goes in the detail; the remedy is running doctor
 /// again once Drive answers.
 fn drive_failed(checks: &mut Checks, name: &str, e: &CliError, profile: &ProfileName) {
-    let mut detail = e.to_string();
-    if let Some(advice) = e.remedy() {
-        detail.push_str(&format!(" ({advice})"));
-    }
+    let detail = with_advice(e);
     checks.add(
         name,
         Level::Fail,
@@ -161,10 +164,7 @@ pub fn run(cli: &DriveCli, profile: &ProfileName, env: &Env<'_>) -> Result<Value
             true
         }
         Err(e) => {
-            let mut detail = e.to_string();
-            if let Some(advice) = e.remedy() {
-                detail.push_str(&format!(" ({advice})"));
-            }
+            let detail = with_advice(&e);
             checks.add(
                 "sign-in",
                 Level::Fail,
@@ -764,6 +764,12 @@ mod tests {
         assert_eq!(check(&v, "docs-index")["status"], "warn");
         assert_eq!(check(&v, "gdrv")["status"], "ok");
         assert_eq!(check(&v, "schedule")["status"], "warn");
+    }
+
+    #[test]
+    fn advice_shows_once() {
+        let apart = CliError::Other("it failed".into()).with_remedy("run x");
+        assert_eq!(with_advice(&apart).matches("run x").count(), 1);
     }
 
     #[test]
