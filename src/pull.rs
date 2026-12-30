@@ -202,6 +202,16 @@ fn status_of(entities: &[Entity], cli: &str) -> EntityStatus {
         .unwrap_or(EntityStatus::Active)
 }
 
+/// Why a pull with no flags (the schedule's) does not run `cli`, or `None`
+/// when it does.
+pub fn not_run_reason(entities: &[Entity], cli: &str) -> Option<String> {
+    if !Section::ALL.iter().any(|s| s.serves(cli)) {
+        return Some("no capture reads it".into());
+    }
+    let status = status_of(entities, cli);
+    (!status.is_active()).then(|| format!("its entities are {}", status.as_str()))
+}
+
 fn plan(entities: &[Entity], args: &PullArgs, year: u16, as_of: &str) -> Vec<Planned> {
     let mut clis: Vec<&str> = Vec::new();
     for e in entities {
