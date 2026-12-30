@@ -47,6 +47,8 @@ fn every_command_renders_its_help() {
         vec!["drive", "logout", "--help"],
         vec!["drive", "client", "import", "--help"],
         vec!["drive", "profiles", "list", "--help"],
+        vec!["migrate", "--help"],
+        vec!["root", "--help"],
     ] {
         let (mut cmd, _home) = taxc();
         cmd.args(&args).assert().success();
@@ -77,6 +79,14 @@ fn a_drive_command_without_a_profile_is_a_usage_error() {
         vec!["--json", "drive", "status", "--local"],
         vec!["--json", "drive", "client", "import", "--stdin"],
         vec!["--json", "drive", "login", "--no-browser"],
+        vec![
+            "--json",
+            "migrate",
+            "--from",
+            "gdrive:owner/folderSource1",
+            "--dry-run",
+        ],
+        vec!["--json", "root"],
     ] {
         let (mut cmd, _home) = taxc();
         let out = cmd.args(&args).write_stdin("").assert().code(2);
@@ -108,4 +118,36 @@ fn profiles_list_reads_no_keychain() {
 fn no_color_is_honoured() {
     let (mut cmd, _home) = taxc();
     cmd.env("NO_COLOR", "1").args(["info"]).assert().success();
+}
+
+#[test]
+fn migrate_checks_its_source_and_profile_before_anything_runs() {
+    for args in [
+        vec![
+            "--json",
+            "migrate",
+            "--profile",
+            "household",
+            "--from",
+            "Tax Docs",
+        ],
+        vec!["--json", "migrate", "--profile", "household"],
+        vec![
+            "--json",
+            "migrate",
+            "--profile",
+            "nobody",
+            "--from",
+            "gdrive:owner/folderSource1",
+        ],
+    ] {
+        let (mut cmd, _home) = taxc();
+        let out = cmd.args(&args).assert().code(2);
+        let v = json_of(&out.get_output().stdout);
+        assert_eq!(v["error"]["code"], "usage", "{args:?}");
+        if args.contains(&"Tax Docs") {
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("not a gdrv folder address"), "{message}");
+        }
+    }
 }
