@@ -70,7 +70,8 @@ enum Command {
     /// entities that claim it and when the index goes stale.
     #[command(subcommand)]
     Docs(docs::DocsCommand),
-    /// The LaunchAgent that runs `taxc pull` on a schedule.
+    /// The LaunchAgent that runs `taxc pull` and then `taxc docs index` on a
+    /// schedule.
     #[command(subcommand)]
     Schedule(schedule::ScheduleCommand),
     /// Check what a scheduled pull needs: the sign-in, the data root, the
@@ -204,14 +205,15 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     confirm::confirm(
                         args.common.force,
                         &format!(
-                            "Install LaunchAgents that run `{}` and `{}` every {} h?",
-                            schedule::Job::Pull.command(&profile),
-                            schedule::Job::DocsIndex.command(&profile),
+                            "Install a LaunchAgent that runs `{}` (a pull, then the docs \
+                             index) every {} h?",
+                            schedule::command(&profile),
                             args.every_hours
                         ),
                     )?;
+                    // The path taxc was run by, not the file a symlink names, so
+                    // an upgrade behind the same path keeps the agent working.
                     let exe = std::env::current_exe()
-                        .and_then(std::fs::canonicalize)
                         .map_err(|e| CliError::Other(format!("finding taxc's own path: {e}")))?;
                     schedule::install(&places, &profile, &exe, args.every_hours)?
                 }
@@ -220,13 +222,37 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                     confirm::gate(
                         &cli.common,
                         args.force,
-                        &format!("Remove the scheduled pull and docs index for `{profile}`?"),
+                        &format!("Remove the scheduled run for `{profile}`?"),
                     )?;
                     schedule::uninstall(&places, &profile)?
                 }
                 schedule::ScheduleCommand::Status(args) => {
                     let profile = drive.profile(args.profile.as_deref())?;
                     schedule::status(&places, &profile)?
+                }
+                schedule::ScheduleCommand::Run(args) => {
+                    let profile = drive.profile(args.profile.as_deref())?;
+                    confirm::require_confirmable(
+                        args.force,
+                        cli.common.interactive(),
+                        "a scheduled run writes to the data root",
+                    )?;
+                    confirm::confirm(
+                        args.force,
+                        &format!("Pull and rebuild the docs index for `{profile}`?"),
+                    )?;
+                    let _ = schedule::trim_log(&places.log(&profile), schedule::LOG_KEEP_LINES);
+                    let (v, exit) = schedule::run(&drive, &profile, now());
+                    output::emit(
+                        cli.common.json,
+                        schedule::RUN_SCHEMA,
+                        v,
+                        schedule::render_run,
+                    );
+                    if exit != 0 {
+                        std::process::exit(exit);
+                    }
+                    return Ok(());
                 }
             };
             output::emit(cli.common.json, schedule::SCHEMA, v, schedule::render);

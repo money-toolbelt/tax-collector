@@ -1,37 +1,47 @@
-//! `taxc schedule`: the LaunchAgents that keep a data root current on the
-//! Mac, in the owner's own session, never as root. Two per Drive profile:
+//! `taxc schedule`: the LaunchAgent that keeps a data root current on the
+//! Mac, in the owner's own session, never as root. One per Drive profile,
+//! `com.piekstra.taxc.<NAME>`, running `taxc --json schedule run --profile
+//! <NAME> --force`: a pull, then the docs index, one after the other.
 //!
-//! | Job | Runs | Log |
-//! |---|---|---|
-//! | `pull` | `taxc --json pull --profile <NAME> --force` | `pull-<NAME>.log` |
-//! | `docs-index` | `taxc --json docs index --profile <NAME> --force` | `docs-index-<NAME>.log` |
+//! It runs every `--every-hours` (default 24) with the `PATH` (and
+//! `XDG_CONFIG_HOME`, when set) of the shell that installed it, so it finds
+//! the provider CLIs, gdrv and their config. It does not run at load: the
+//! first run comes one interval after install.
 //!
-//! Both run every `--every-hours` (default 24) with the `PATH` of the shell
-//! that installed them, so they find the provider CLIs and gdrv. Each run's
-//! report is appended to its log in `~/.local/state/taxc/`. Neither runs at
-//! load: the first run comes one interval after install.
+//! Each run appends a summary to `~/.local/state/taxc/schedule-<NAME>.log`:
+//! exit codes and counts, never the captures' rows, which are in Drive's
+//! `collector-status.json`. The directory is 0700 and the log 0600, and a
+//! run keeps the log to its last [`LOG_KEEP_LINES`] lines.
 
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use pk_cli_config::profile::ProfileName;
-use pk_cli_core::CliError;
+use pk_cli_core::{confirm, CliError};
+use pk_cli_drive::google::DriveCli;
 use serde_json::{json, Value};
 
-use crate::process;
+use crate::{docs, gdrv, process, pull};
 
 pub const DEFAULT_EVERY_HOURS: u64 = 24;
 pub const SCHEMA: &str = "tax-schedule";
+pub const RUN_SCHEMA: &str = "tax-schedule-run";
+
+/// A run keeps the log to this many lines.
+pub const LOG_KEEP_LINES: usize = 2000;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ScheduleCommand {
-    /// Write the LaunchAgents and load them, replacing any already there.
+    /// Write the LaunchAgent and load it, replacing one already there.
     Install(InstallArgs),
-    /// Unload the LaunchAgents and remove them.
+    /// Unload the LaunchAgent and remove it.
     Uninstall(ProfileArgs),
-    /// Whether each is installed and loaded, how often it runs, its last
-    /// exit and its log.
+    /// Whether it is installed and loaded, how often it runs, its last exit
+    /// and its log.
     Status(StatusArgs),
+    /// What the LaunchAgent runs: `taxc pull`, then `taxc docs index`, both
+    /// forced, with a summary of each (tax-schedule-run/v1).
+    Run(ProfileArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -55,42 +65,34 @@ pub struct StatusArgs {
 pub struct InstallArgs {
     #[command(flatten)]
     pub common: ProfileArgs,
-    /// Hours between runs (1 to 168).
-    #[arg(long, value_name = "HOURS", default_value_t = DEFAULT_EVERY_HOURS)]
+    /// Hours between runs.
+    #[arg(
+        long,
+        value_name = "HOURS",
+        default_value_t = DEFAULT_EVERY_HOURS,
+        value_parser = clap::value_parser!(u64).range(1..=168),
+    )]
     pub every_hours: u64,
 }
 
-/// What a LaunchAgent runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Job {
-    Pull,
-    DocsIndex,
+/// taxc's arguments in the agent, after the executable.
+fn agent_args(profile: &ProfileName) -> Vec<String> {
+    [
+        "--json",
+        "schedule",
+        "run",
+        "--profile",
+        profile.as_str(),
+        "--force",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect()
 }
 
-pub const JOBS: [Job; 2] = [Job::Pull, Job::DocsIndex];
-
-impl Job {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Job::Pull => "pull",
-            Job::DocsIndex => "docs-index",
-        }
-    }
-
-    /// taxc's arguments after `--json`.
-    fn args(self, profile: &ProfileName) -> Vec<String> {
-        let mut args: Vec<String> = match self {
-            Job::Pull => vec!["pull".into()],
-            Job::DocsIndex => vec!["docs".into(), "index".into()],
-        };
-        args.extend(["--profile".into(), profile.to_string(), "--force".into()]);
-        args
-    }
-
-    /// The command line, for prompts and status.
-    pub fn command(self, profile: &ProfileName) -> String {
-        format!("taxc {}", self.args(profile).join(" "))
-    }
+/// The command line the agent runs, for prompts and status.
+pub fn command(profile: &ProfileName) -> String {
+    format!("taxc {}", agent_args(profile).join(" "))
 }
 
 /// Where things live. Each `TAXC_*` override is for tests only.
@@ -114,17 +116,17 @@ impl Places {
         })
     }
 
-    pub fn plist(&self, job: Job, profile: &ProfileName) -> PathBuf {
-        self.agents.join(format!("{}.plist", label(job, profile)))
+    pub fn plist(&self, profile: &ProfileName) -> PathBuf {
+        self.agents.join(format!("{}.plist", label(profile)))
     }
 
-    pub fn log(&self, job: Job, profile: &ProfileName) -> PathBuf {
-        self.state.join(format!("{}-{profile}.log", job.as_str()))
+    pub fn log(&self, profile: &ProfileName) -> PathBuf {
+        self.state.join(format!("schedule-{profile}.log"))
     }
 }
 
-pub fn label(job: Job, profile: &ProfileName) -> String {
-    format!("com.piekstra.taxc.{}.{profile}", job.as_str())
+pub fn label(profile: &ProfileName) -> String {
+    format!("com.piekstra.taxc.{profile}")
 }
 
 fn xml(s: &str) -> String {
@@ -134,9 +136,16 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The variables the agents run with: the installing shell's `PATH`, so they
-/// find the provider CLIs and gdrv, and `XDG_CONFIG_HOME` when set, so they
-/// read the profiles the install used.
+fn unxml(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+/// The variables the agent runs with: the installing shell's `PATH`, so it
+/// finds the provider CLIs and gdrv, and `XDG_CONFIG_HOME` when set, so it
+/// reads the config the install used.
 pub fn agent_env() -> Vec<(String, String)> {
     let mut env = vec![(
         "PATH".to_string(),
@@ -151,17 +160,16 @@ pub fn agent_env() -> Vec<(String, String)> {
     env
 }
 
-/// One agent's plist.
+/// The agent's plist.
 pub fn plist(
-    job: Job,
     profile: &ProfileName,
     exe: &Path,
     every_secs: u64,
     env: &[(String, String)],
     log: &Path,
 ) -> String {
-    let mut args = vec![exe.to_string_lossy().into_owned(), "--json".into()];
-    args.extend(job.args(profile));
+    let mut args = vec![exe.to_string_lossy().into_owned()];
+    args.extend(agent_args(profile));
     let args: String = args
         .iter()
         .map(|a| format!("    <string>{}</string>\n", xml(a)))
@@ -204,107 +212,9 @@ pub fn plist(
 </dict>
 </plist>
 "#,
-        label = xml(&label(job, profile)),
+        label = xml(&label(profile)),
         log = xml(&log.to_string_lossy()),
     )
-}
-
-fn uid() -> u32 {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { libc::getuid() }
-}
-
-fn launchctl(places: &Places, args: &[&str]) -> Result<process::Ran, CliError> {
-    process::run(
-        &places.launchctl,
-        args,
-        None,
-        std::time::Duration::from_secs(30),
-    )
-    .map_err(|e| CliError::Other(format!("running launchctl: {e}")))
-}
-
-fn io(what: &str, path: &Path, e: std::io::Error) -> CliError {
-    CliError::Other(format!("{what} {}: {e}", path.display()))
-}
-
-/// Write both agents and load them, replacing any already loaded.
-pub fn install(
-    places: &Places,
-    profile: &ProfileName,
-    exe: &Path,
-    every_hours: u64,
-) -> Result<Value, CliError> {
-    if !(1..=168).contains(&every_hours) {
-        return Err(CliError::Usage(format!(
-            "--every-hours {every_hours}: from 1 to 168"
-        )));
-    }
-    std::fs::create_dir_all(&places.state).map_err(|e| io("creating", &places.state, e))?;
-    std::fs::create_dir_all(&places.agents).map_err(|e| io("creating", &places.agents, e))?;
-    let domain = format!("gui/{}", uid());
-    for job in JOBS {
-        let file = places.plist(job, profile);
-        let log = places.log(job, profile);
-        let text = plist(job, profile, exe, every_hours * 3600, &agent_env(), &log);
-        std::fs::write(&file, text).map_err(|e| io("writing", &file, e))?;
-        let service = format!("{domain}/{}", label(job, profile));
-        let _ = launchctl(places, &["bootout", &service]);
-        let ran = launchctl(places, &["bootstrap", &domain, &file.to_string_lossy()])?;
-        if ran.code != Some(0) {
-            return Err(CliError::Other(format!(
-                "`launchctl bootstrap {domain} {}` exited {:?}: {}",
-                file.display(),
-                ran.code,
-                String::from_utf8_lossy(&ran.stderr).trim()
-            ))
-            .with_remedy(format!(
-                "`taxc schedule status --profile {profile}` shows what is loaded"
-            )));
-        }
-    }
-    status(places, profile)
-}
-
-/// Unload both agents and remove them.
-pub fn uninstall(places: &Places, profile: &ProfileName) -> Result<Value, CliError> {
-    let mut jobs = Vec::new();
-    for job in JOBS {
-        let file = places.plist(job, profile);
-        let service = format!("gui/{}/{}", uid(), label(job, profile));
-        let _ = launchctl(places, &["bootout", &service]);
-        let removed = match std::fs::remove_file(&file) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io("removing", &file, e)),
-        };
-        jobs.push(json!({
-            "job": job.as_str(),
-            "label": label(job, profile),
-            "removed": removed,
-            "installed": false,
-            "loaded": false,
-        }));
-    }
-    Ok(json!({ "profile": profile.as_str(), "jobs": jobs }))
-}
-
-/// What launchd says of an agent: loaded, and its last exit code.
-fn loaded(places: &Places, job: Job, profile: &ProfileName) -> (bool, Option<i64>) {
-    let service = format!("gui/{}/{}", uid(), label(job, profile));
-    match launchctl(places, &["print", &service]) {
-        Ok(ran) if ran.code == Some(0) => {
-            let text = String::from_utf8_lossy(&ran.stdout);
-            let last = text.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("last exit code = ")
-                    .and_then(|v| v.split_whitespace().next())
-                    .and_then(|v| v.parse::<i64>().ok())
-            });
-            (true, last)
-        }
-        _ => (false, None),
-    }
 }
 
 /// The interval an installed agent runs at, from its plist.
@@ -316,11 +226,179 @@ fn interval(text: &str) -> Option<u64> {
     rest.get(start..end)?.trim().parse().ok()
 }
 
-fn job_status(places: &Places, job: Job, profile: &ProfileName) -> Value {
-    let file = places.plist(job, profile);
+/// The executable an installed agent runs, from its plist.
+fn program(text: &str) -> Option<PathBuf> {
+    let at = text.find("<key>ProgramArguments</key>")?;
+    let rest = &text[at..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest.find("</string>")?;
+    Some(PathBuf::from(unxml(rest.get(start..end)?)))
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+fn launchctl(places: &Places, args: &[&str]) -> Result<process::Ran, CliError> {
+    let ran = process::run(
+        &places.launchctl,
+        args,
+        None,
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| CliError::Other(format!("running launchctl: {e}")))?;
+    if ran.timed_out {
+        return Err(CliError::Other(
+            "launchctl did not answer in 30 seconds".into(),
+        ));
+    }
+    Ok(ran)
+}
+
+fn io(what: &str, path: &Path, e: std::io::Error) -> CliError {
+    CliError::Other(format!("{what} {}: {e}", path.display()))
+}
+
+/// The state directory, 0700, and the log in it, 0600, made before launchd
+/// opens the log, so it appends to a file only the owner can read.
+fn private_log(places: &Places, profile: &ProfileName) -> Result<PathBuf, CliError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&places.state)
+        .map_err(|e| io("creating", &places.state, e))?;
+    std::fs::set_permissions(&places.state, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| io("restricting", &places.state, e))?;
+    let log = places.log(profile);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log)
+        .map_err(|e| io("creating", &log, e))?;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| io("restricting", &log, e))?;
+    Ok(log)
+}
+
+fn bootstrap(places: &Places, file: &Path) -> Result<(), String> {
+    let domain = format!("gui/{}", uid());
+    match launchctl(places, &["bootstrap", &domain, &file.to_string_lossy()]) {
+        Ok(ran) if ran.code == Some(0) => Ok(()),
+        Ok(ran) => Err(format!(
+            "`launchctl bootstrap {domain} {}` exited {:?}: {}",
+            file.display(),
+            ran.code,
+            String::from_utf8_lossy(&ran.stderr).trim()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Write the agent and load it, replacing one already loaded. If the new
+/// one does not load, the one it replaced is put back and loaded again.
+pub fn install(
+    places: &Places,
+    profile: &ProfileName,
+    exe: &Path,
+    every_hours: u64,
+) -> Result<Value, CliError> {
+    if !(1..=168).contains(&every_hours) {
+        return Err(CliError::Usage(format!(
+            "--every-hours {every_hours}: from 1 to 168"
+        )));
+    }
+    let log = private_log(places, profile)?;
+    std::fs::create_dir_all(&places.agents).map_err(|e| io("creating", &places.agents, e))?;
+    let file = places.plist(profile);
+    let previous = std::fs::read_to_string(&file).ok();
+    let text = plist(profile, exe, every_hours * 3600, &agent_env(), &log);
+    std::fs::write(&file, text).map_err(|e| io("writing", &file, e))?;
+    let service = format!("gui/{}/{}", uid(), label(profile));
+    let _ = launchctl(places, &["bootout", &service]);
+    if let Err(failed) = bootstrap(places, &file) {
+        let state = match previous {
+            Some(old) => match std::fs::write(&file, old) {
+                Ok(()) => match bootstrap(places, &file) {
+                    Ok(()) => "the agent it replaced is back and loaded",
+                    Err(_) => "the agent it replaced is back but not loaded",
+                },
+                Err(_) => "the agent it replaced could not be put back",
+            },
+            None => match std::fs::remove_file(&file) {
+                Ok(()) => "nothing is installed",
+                Err(_) => "its plist is left, not loaded",
+            },
+        };
+        return Err(
+            CliError::Other(format!("{failed}; {state}")).with_remedy(format!(
+                "`taxc schedule status --profile {profile}` shows what is loaded"
+            )),
+        );
+    }
+    status(places, profile)
+}
+
+/// Unload the agent and remove it.
+pub fn uninstall(places: &Places, profile: &ProfileName) -> Result<Value, CliError> {
+    let file = places.plist(profile);
+    let service = format!("gui/{}/{}", uid(), label(profile));
+    let _ = launchctl(places, &["bootout", &service]);
+    let removed = match std::fs::remove_file(&file) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io("removing", &file, e)),
+    };
+    let mut v = status(places, profile)?;
+    v["removed"] = json!(removed);
+    Ok(v)
+}
+
+/// What launchd says of the agent: loaded or not, its last exit code, and
+/// why it could not be asked, if it could not. `launchctl print` exits 113
+/// for a service it does not have.
+fn loaded(places: &Places, profile: &ProfileName) -> (bool, Option<i64>, Option<String>) {
+    let service = format!("gui/{}/{}", uid(), label(profile));
+    match launchctl(places, &["print", &service]) {
+        Ok(ran) if ran.code == Some(0) => {
+            let text = String::from_utf8_lossy(&ran.stdout);
+            let last = text.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("last exit code = ")
+                    .and_then(|v| v.split_whitespace().next())
+                    .and_then(|v| v.parse::<i64>().ok())
+            });
+            (true, last, None)
+        }
+        Ok(ran) if ran.code == Some(113) => (false, None, None),
+        Ok(ran) => (
+            false,
+            None,
+            Some(format!(
+                "`launchctl print {service}` exited {:?}: {}",
+                ran.code,
+                String::from_utf8_lossy(&ran.stderr).trim()
+            )),
+        ),
+        Err(e) => (false, None, Some(e.to_string())),
+    }
+}
+
+/// `tax-schedule/v1`: the same keys from `install`, `uninstall` and
+/// `status`; `removed` is `null` except from `uninstall`.
+pub fn status(places: &Places, profile: &ProfileName) -> Result<Value, CliError> {
+    let file = places.plist(profile);
     let text = std::fs::read_to_string(&file).ok();
-    let (loaded, last_exit) = loaded(places, job, profile);
-    let log = places.log(job, profile);
+    let (loaded, last_exit, launchctl_error) = loaded(places, profile);
+    let program = text.as_deref().and_then(program);
+    let log = places.log(profile);
     let meta = std::fs::metadata(&log).ok();
     let log_modified = meta
         .as_ref()
@@ -328,59 +406,173 @@ fn job_status(places: &Places, job: Job, profile: &ProfileName) -> Value {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .map(pk_cli_core::dates::fmt_rfc3339);
-    json!({
-        "job": job.as_str(),
-        "label": label(job, profile),
-        "command": job.command(profile),
+    Ok(json!({
+        "profile": profile.as_str(),
+        "label": label(profile),
+        "command": command(profile),
         "installed": text.is_some(),
         "loaded": loaded,
+        "launchctl_error": launchctl_error,
+        "program": program.as_ref().map(|p| p.to_string_lossy()),
+        "program_ok": program.as_deref().map(executable),
         "every_hours": text.as_deref().and_then(interval).map(|s| s / 3600),
         "last_exit": last_exit,
         "plist": file.to_string_lossy(),
         "log": log.to_string_lossy(),
         "log_bytes": meta.as_ref().map(std::fs::Metadata::len),
         "log_modified": log_modified,
-    })
-}
-
-pub fn status(places: &Places, profile: &ProfileName) -> Result<Value, CliError> {
-    let jobs: Vec<Value> = JOBS
-        .iter()
-        .map(|&job| job_status(places, job, profile))
-        .collect();
-    Ok(json!({ "profile": profile.as_str(), "jobs": jobs }))
+        "removed": Value::Null,
+    }))
 }
 
 pub fn render(v: &Value) {
     let profile = v["profile"].as_str().unwrap_or("?");
-    for j in v["jobs"].as_array().into_iter().flatten() {
-        let job = j["job"].as_str().unwrap_or("?");
-        if j["installed"] != true {
-            println!(
-                "{job:10} not scheduled for `{profile}`{}",
-                if j["removed"] == true {
-                    " (removed)"
-                } else {
-                    ""
-                }
-            );
-            continue;
-        }
+    if v["installed"] != true {
         println!(
-            "{job:10} every {} h, {}{}; log {}",
-            j["every_hours"],
-            if j["loaded"] == true {
-                "loaded"
+            "no scheduled run for `{profile}`{}",
+            if v["removed"] == true {
+                " (removed)"
             } else {
-                "NOT loaded"
-            },
-            match j["last_exit"].as_i64() {
-                Some(code) => format!(", last exit {code}"),
-                None => String::new(),
-            },
-            j["log"].as_str().unwrap_or("?")
+                ""
+            }
+        );
+        if let Some(e) = v["launchctl_error"].as_str() {
+            println!("launchctl: {e}");
+        }
+        return;
+    }
+    println!(
+        "`{}` every {} h, {}{}",
+        v["command"].as_str().unwrap_or("?"),
+        v["every_hours"],
+        if v["loaded"] == true {
+            "loaded"
+        } else {
+            "NOT loaded"
+        },
+        match v["last_exit"].as_i64() {
+            Some(code) => format!(", last exit {code}"),
+            None => String::new(),
+        }
+    );
+    if v["program_ok"] == false {
+        println!(
+            "its taxc is gone: {}; install it again",
+            v["program"].as_str().unwrap_or("?")
         );
     }
+    if let Some(e) = v["launchctl_error"].as_str() {
+        println!("launchctl: {e}");
+    }
+    println!("log: {}", v["log"].as_str().unwrap_or("?"));
+}
+
+// ------------------------------------------------------------ the run
+
+/// What a step that did not finish says: its exit and why, not its rows.
+fn failed(e: &CliError) -> Value {
+    json!({
+        "exit": e.exit_code(),
+        "error": e.to_json()["error"],
+    })
+}
+
+/// A pull's report, cut to what the log keeps: counts, not rows.
+pub fn pull_summary(dto: &Value, exit: i32) -> Value {
+    json!({
+        "exit": exit,
+        "year": dto["year"],
+        "captures": dto["captures"].as_array().map_or(0, Vec::len),
+        "counts": dto["counts"],
+        "status_written": dto["status_written"],
+    })
+}
+
+/// A docs index run's report, cut the same way.
+pub fn docs_summary(dto: &Value) -> Value {
+    json!({
+        "exit": 0,
+        "count": dto["count"],
+        "unclaimed": dto["unclaimed"],
+        "written": dto["written"],
+        "stale_after": dto["stale_after"],
+    })
+}
+
+/// The run's exit: the pull's, unless it is 0 and the index's is not.
+pub fn run_exit(pull: i32, docs: i32) -> i32 {
+    if pull != 0 {
+        pull
+    } else {
+        docs
+    }
+}
+
+/// Keep a log to its last `keep` lines. launchd appends to it, so the
+/// next write lands after what is kept.
+pub fn trim_log(path: &Path, keep: usize) -> std::io::Result<()> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= keep {
+        return Ok(());
+    }
+    let mut kept = lines[lines.len() - keep..].join("\n");
+    kept.push('\n');
+    std::fs::write(path, kept)
+}
+
+/// A pull, then the docs index, as the agent runs them. Each step's
+/// failure is reported and the next still runs.
+pub fn run(drive: &DriveCli, profile: &ProfileName, now: i64) -> (Value, i32) {
+    let pull_args = pull::PullArgs {
+        profile: Some(profile.to_string()),
+        force: true,
+        ..pull::PullArgs::default()
+    };
+    let pulled = pull::Env::today(now).and_then(|env| {
+        let checked = pull::check(drive, &pull_args, &env)?;
+        let mut ask = |prompt: &str| confirm::confirm(true, prompt);
+        pull::run(drive, &checked, &pull_args, &env, &mut ask)
+    });
+    let (pull, pull_exit) = match pulled {
+        Ok(outcome) => (pull_summary(&outcome.dto, outcome.exit), outcome.exit),
+        Err(e) => (failed(&e), e.exit_code()),
+    };
+    let docs_args = docs::IndexArgs {
+        profile: Some(profile.to_string()),
+        dry_run: false,
+        force: true,
+    };
+    let indexed = gdrv::Gdrv::locate().and_then(|gdrv| {
+        let mut ask = |prompt: &str| confirm::confirm(true, prompt);
+        docs::index(drive, &gdrv, profile, &docs_args, now, &mut ask)
+    });
+    let (docs, docs_exit) = match indexed {
+        Ok(v) => (docs_summary(&v), 0),
+        Err(e) => (failed(&e), e.exit_code()),
+    };
+    let exit = run_exit(pull_exit, docs_exit);
+    (
+        json!({
+            "profile": profile.as_str(),
+            "ran_at": pk_cli_core::dates::fmt_rfc3339(now),
+            "exit": exit,
+            "pull": pull,
+            "docs_index": docs,
+        }),
+        exit,
+    )
+}
+
+pub fn render_run(v: &Value) {
+    println!(
+        "{} pull exit {}, docs index exit {}",
+        v["ran_at"].as_str().unwrap_or("?"),
+        v["pull"]["exit"],
+        v["docs_index"]["exit"]
+    );
 }
 
 #[cfg(test)]
@@ -400,99 +592,120 @@ mod tests {
         }
     }
 
-    fn job<'a>(v: &'a Value, name: &str) -> &'a Value {
-        v["jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|j| j["job"] == name)
-            .unwrap()
+    /// A launchctl that logs its calls and answers `print` with `print`.
+    fn logging(dir: &Path, print: &str, bootstrap_exit: i32) -> (Places, PathBuf) {
+        let log = dir.join("launchctl.log");
+        let body = format!(
+            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) {print} ;;\n  bootstrap) exit {bootstrap_exit} ;;\nesac\nexit 0",
+            log.display()
+        );
+        (places(dir, &body), log)
     }
 
     #[test]
-    fn each_agent_runs_its_forced_json_command_as_the_profile() {
+    fn the_agent_runs_the_scheduled_run_as_the_profile() {
         let p = plist(
-            Job::Pull,
             &profile(),
             Path::new("/Users/x/.cargo/bin/taxc"),
             86_400,
             &[("PATH".into(), "/usr/bin:/bin:/a&b".into())],
-            Path::new("/Users/x/.local/state/taxc/pull-household.log"),
+            Path::new("/Users/x/.local/state/taxc/schedule-household.log"),
         );
-        assert!(p.contains("<string>com.piekstra.taxc.pull.household</string>"));
+        assert!(p.contains("<string>com.piekstra.taxc.household</string>"));
         assert!(p.contains(
-            "    <string>/Users/x/.cargo/bin/taxc</string>\n    <string>--json</string>\n    <string>pull</string>\n    <string>--profile</string>\n    <string>household</string>\n    <string>--force</string>\n"
+            "    <string>/Users/x/.cargo/bin/taxc</string>\n    <string>--json</string>\n    <string>schedule</string>\n    <string>run</string>\n    <string>--profile</string>\n    <string>household</string>\n    <string>--force</string>\n"
         ));
         assert!(p.contains("<integer>86400</integer>"));
         assert!(p.contains("<key>RunAtLoad</key>\n  <false/>"));
         assert!(p.contains("/a&amp;b"));
         assert!(!p.contains("UserName"), "never as another user");
         assert_eq!(interval(&p), Some(86_400));
-
-        let d = plist(
-            Job::DocsIndex,
-            &profile(),
-            Path::new("/opt/taxc"),
-            3600,
-            &[],
-            Path::new("/l"),
-        );
-        assert!(d.contains("<string>com.piekstra.taxc.docs-index.household</string>"));
-        assert!(d.contains(
-            "    <string>--json</string>\n    <string>docs</string>\n    <string>index</string>\n    <string>--profile</string>\n    <string>household</string>\n    <string>--force</string>\n"
-        ));
+        assert_eq!(program(&p), Some(PathBuf::from("/Users/x/.cargo/bin/taxc")));
+        let odd = plist(&profile(), Path::new("/a&b/taxc"), 1, &[], Path::new("/l"));
+        assert_eq!(program(&odd), Some(PathBuf::from("/a&b/taxc")));
     }
 
     #[test]
-    fn install_loads_both_status_reads_them_and_uninstall_removes_them() {
+    fn install_loads_it_status_reads_it_and_uninstall_removes_it() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("launchctl.log");
-        let body = format!(
-            "echo \"$*\" >> '{}'\ncase \"$1\" in\n  print) echo 'state = running'; echo '\tlast exit code = 3' ;;\nesac\nexit 0",
-            log.display()
+        let (places, log) = logging(
+            dir.path(),
+            "echo 'state = running'; echo '\tlast exit code = 3'",
+            0,
         );
-        let places = places(dir.path(), &body);
-        let v = install(&places, &profile(), Path::new("/opt/taxc"), 12).unwrap();
-        for name in ["pull", "docs-index"] {
-            let j = job(&v, name);
-            assert_eq!(j["installed"], true, "{v}");
-            assert_eq!(j["loaded"], true);
-            assert_eq!(j["every_hours"], 12);
-            assert_eq!(j["last_exit"], 3);
-        }
+        let exe = script(dir.path(), "taxc", "exit 0");
+        let v = install(&places, &profile(), &exe, 12).unwrap();
+        assert_eq!(v["installed"], true, "{v}");
+        assert_eq!(v["loaded"], true);
+        assert_eq!(v["every_hours"], 12);
+        assert_eq!(v["last_exit"], 3);
+        assert_eq!(v["program_ok"], true);
+        assert_eq!(v["launchctl_error"], Value::Null);
+        assert_eq!(v["removed"], Value::Null);
         assert_eq!(
-            job(&v, "docs-index")["command"],
-            "taxc docs index --profile household --force"
+            v["command"],
+            "taxc --json schedule run --profile household --force"
         );
-        assert!(places.state.is_dir(), "the logs' directory is made");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&places.state), 0o700);
+        assert_eq!(mode(&places.log(&profile())), 0o600);
         let calls = std::fs::read_to_string(&log).unwrap();
         let uid = uid();
-        for label in ["pull", "docs-index"] {
-            assert!(calls.contains(&format!(
-                "bootout gui/{uid}/com.piekstra.taxc.{label}.household"
-            )));
-        }
-        assert_eq!(calls.matches(&format!("bootstrap gui/{uid} ")).count(), 2);
+        assert!(calls.contains(&format!("bootout gui/{uid}/com.piekstra.taxc.household")));
+        assert!(calls.contains(&format!("bootstrap gui/{uid} ")));
+
+        // The taxc it names is gone after a rebuild.
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(status(&places, &profile()).unwrap()["program_ok"], false);
 
         let gone = uninstall(&places, &profile()).unwrap();
-        assert_eq!(job(&gone, "pull")["removed"], true);
-        assert_eq!(job(&gone, "docs-index")["removed"], true);
-        assert!(!places.plist(Job::Pull, &profile()).exists());
-        let again = uninstall(&places, &profile()).unwrap();
-        assert_eq!(job(&again, "pull")["removed"], false);
+        assert_eq!(gone["removed"], true);
+        assert_eq!(gone["installed"], false);
+        let keys = |v: &Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&gone), keys(&v), "one shape for every command");
+        assert!(!places.plist(&profile()).exists());
+        assert_eq!(uninstall(&places, &profile()).unwrap()["removed"], false);
     }
 
     #[test]
-    fn a_failed_load_is_an_error_and_a_bad_interval_is_usage() {
+    fn a_failed_load_puts_back_what_was_there() {
         let dir = tempfile::tempdir().unwrap();
-        let places = places(
-            dir.path(),
-            "[ \"$1\" = bootstrap ] && { echo nope >&2; exit 5; }\nexit 0",
+        let (good, _) = logging(dir.path(), "echo '\tlast exit code = 0'", 0);
+        install(&good, &profile(), Path::new("/opt/old/taxc"), 24).unwrap();
+        let (bad, log) = logging(dir.path(), "exit 113", 5);
+        let err = install(&bad, &profile(), Path::new("/opt/new/taxc"), 6).unwrap_err();
+        assert!(err.to_string().contains("exited Some(5)"), "{err}");
+        assert!(
+            err.to_string().contains("not loaded"),
+            "the old one does not load either: {err}"
         );
-        let err = install(&places, &profile(), Path::new("/opt/taxc"), 24).unwrap_err();
-        assert!(err.to_string().contains("nope"), "{err}");
-        let calls = std::fs::read_dir(&places.agents).unwrap().count();
-        assert_eq!(calls, 1, "it stops at the first agent that does not load");
+        let text = std::fs::read_to_string(bad.plist(&profile())).unwrap();
+        assert!(text.contains("/opt/old/taxc"), "the old plist is back");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .matches("bootstrap ")
+                .count(),
+            3,
+            "one good load, the failed one, and the old one again"
+        );
+
+        let fresh = tempfile::tempdir().unwrap();
+        let (bad, _) = logging(fresh.path(), "exit 113", 5);
+        let err = install(&bad, &profile(), Path::new("/opt/taxc"), 6).unwrap_err();
+        assert!(err.to_string().contains("nothing is installed"), "{err}");
+        assert!(!bad.plist(&profile()).exists());
+    }
+
+    #[test]
+    fn a_bad_interval_is_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = places(dir.path(), "exit 0");
         assert_eq!(
             install(&places, &profile(), Path::new("/opt/taxc"), 0)
                 .unwrap_err()
@@ -502,14 +715,54 @@ mod tests {
     }
 
     #[test]
-    fn status_without_agents_says_so() {
+    fn status_tells_not_loaded_from_not_asked() {
         let dir = tempfile::tempdir().unwrap();
-        let places = places(dir.path(), "exit 113");
-        let v = status(&places, &profile()).unwrap();
-        for name in ["pull", "docs-index"] {
-            assert_eq!(job(&v, name)["installed"], false);
-            assert_eq!(job(&v, name)["loaded"], false);
-            assert_eq!(job(&v, name)["every_hours"], Value::Null);
-        }
+        let none = places(dir.path(), "exit 113");
+        let v = status(&none, &profile()).unwrap();
+        assert_eq!(v["installed"], false);
+        assert_eq!(v["loaded"], false);
+        assert_eq!(v["launchctl_error"], Value::Null);
+        assert_eq!(v["every_hours"], Value::Null);
+
+        let broken = places(dir.path(), "echo 'no session' >&2; exit 1");
+        let v = status(&broken, &profile()).unwrap();
+        assert_eq!(v["loaded"], false);
+        assert!(v["launchctl_error"]
+            .as_str()
+            .unwrap()
+            .contains("no session"));
+    }
+
+    #[test]
+    fn a_run_keeps_counts_not_rows() {
+        let dto = json!({
+            "year": 2026,
+            "root": {"id": "folderRoot1", "name": "Tax"},
+            "captures": [{"provider": "exa", "profile": "p", "path": "x"}],
+            "counts": {"ok": 1},
+            "status_written": true,
+        });
+        let s = pull_summary(&dto, 0);
+        assert_eq!(
+            s,
+            json!({"exit": 0, "year": 2026, "captures": 1, "counts": {"ok": 1},
+                "status_written": true})
+        );
+        assert_eq!(run_exit(0, 4), 4);
+        assert_eq!(run_exit(3, 0), 3);
+        assert_eq!(run_exit(5, 4), 5);
+    }
+
+    #[test]
+    fn the_log_keeps_its_last_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("l.log");
+        let text: String = (0..10).map(|i| format!("{i}\n")).collect();
+        std::fs::write(&log, text).unwrap();
+        trim_log(&log, 3).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "7\n8\n9\n");
+        trim_log(&log, 3).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "7\n8\n9\n");
+        trim_log(&dir.path().join("none"), 3).unwrap();
     }
 }
