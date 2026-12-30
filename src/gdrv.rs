@@ -276,6 +276,7 @@ pub mod test_support {
     const BODY: &str = r#"
 d="$FAKE_GDRV_DIR"
 echo "$*" >> "$d/calls.log"
+if [ -f "$d/leak" ]; then sleep 30 & fi
 if [ -f "$d/fail" ]; then cat "$d/fail.json"; exit "$(cat "$d/fail")"; fi
 cmd=""; addr=""
 for a in "$@"; do
@@ -362,6 +363,11 @@ esac
             }));
             self.save();
             id
+        }
+
+        /// Each later call leaves something running that holds its output.
+        pub fn leak(&self) {
+            std::fs::write(self.dir.path().join("leak"), "").unwrap();
         }
 
         /// A listing in another mode than `whole`.
@@ -497,5 +503,16 @@ mod tests {
             assert_eq!(err.exit_code(), 1);
         }
         assert!(fake.calls().is_empty(), "a write command reached gdrv");
+    }
+
+    #[test]
+    fn an_answer_whose_output_was_held_open_is_not_used() {
+        let fake = test_support::FakeGdrv::new();
+        fake.file("entities.json", "{}");
+        fake.leak();
+        let address = Address::parse(test_support::ADDRESS).unwrap();
+        let err = fake.gdrv.list_tree(&address).unwrap_err();
+        assert_eq!(err.exit_code(), 5, "{err}");
+        assert!(err.to_string().contains("may be short"), "{err}");
     }
 }
