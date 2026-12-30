@@ -120,6 +120,27 @@ processes it runs when it gets SIGINT, SIGTERM or SIGHUP. Exit 3 is gdrv's sign-
 Keychain dialog: answer the dialog, and do not run the migration again at
 once.
 
+## Docs index
+
+```sh
+taxc docs index --profile <NAME> --dry-run   # what the index would hold
+taxc docs index --profile <NAME>             # rebuild docs-index.json
+taxc docs status --profile <NAME>            # when it was made, and whether it is stale
+```
+
+The documents stay where they are, in Tax Docs; the index links each one
+(decision D1). `taxc docs index` lists the tree `collector.json` names
+(`tax_docs`) through gdrv, with gdrv's read commands only, and writes
+`docs-index.json` (`tax-docs-index/v1`). Each document has its Drive id,
+name, path, year, place (`year`, `inbox` or `other`), kind, size, time,
+md5 and link, the entities that claim it (`entities`, by tax-engine's own
+rule, the one its checklist uses) and the forms its filename carries for
+them (`forms`). The index records `generated_at` and `stale_after`
+(`docs_index.max_age_hours` in `collector.json`, 7 days by default); past
+`stale_after` a reader treats it as out of date. `taxc docs status` says
+whether it is (`tax-docs-status/v1`). Settings that name no tree, or no
+index yet, are exit 4.
+
 ## Pull
 
 ```sh
