@@ -623,7 +623,7 @@ mod tests {
     use crate::process::test_support::script;
 
     fn profile() -> ProfileName {
-        ProfileName::parse("household").unwrap()
+        ProfileName::parse("primary").unwrap()
     }
 
     fn places(dir: &Path, launchctl_body: &str) -> Places {
@@ -652,11 +652,11 @@ mod tests {
             Path::new("/Users/x/.cargo/bin/taxc"),
             86_400,
             &[("PATH".into(), "/usr/bin:/bin:/a&b".into())],
-            Path::new("/Users/x/.local/state/taxc/schedule-household.log"),
+            Path::new("/Users/x/.local/state/taxc/schedule-primary.log"),
         );
-        assert!(p.contains("<string>com.piekstra.taxc.household</string>"));
+        assert!(p.contains("<string>com.piekstra.taxc.primary</string>"));
         assert!(p.contains(
-            "    <string>/Users/x/.cargo/bin/taxc</string>\n    <string>--json</string>\n    <string>schedule</string>\n    <string>run</string>\n    <string>--profile</string>\n    <string>household</string>\n    <string>--force</string>\n"
+            "    <string>/Users/x/.cargo/bin/taxc</string>\n    <string>--json</string>\n    <string>schedule</string>\n    <string>run</string>\n    <string>--profile</string>\n    <string>primary</string>\n    <string>--force</string>\n"
         ));
         assert!(p.contains("<integer>86400</integer>"));
         assert!(p.contains("<key>RunAtLoad</key>\n  <false/>"));
@@ -688,14 +688,14 @@ mod tests {
         assert_eq!(v["removed"], Value::Null);
         assert_eq!(
             v["command"],
-            "taxc --json schedule run --profile household --force"
+            "taxc --json schedule run --profile primary --force"
         );
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&places.state), 0o700);
         assert_eq!(mode(&places.log(&profile())), 0o600);
         let calls = std::fs::read_to_string(&log).unwrap();
         let uid = uid();
-        assert!(calls.contains(&format!("bootout gui/{uid}/com.piekstra.taxc.household")));
+        assert!(calls.contains(&format!("bootout gui/{uid}/com.piekstra.taxc.primary")));
         assert!(calls.contains(&format!("bootstrap gui/{uid} ")));
 
         // The taxc it names is gone after a rebuild.

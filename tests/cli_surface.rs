@@ -114,7 +114,7 @@ fn a_drive_command_without_a_profile_is_a_usage_error() {
 #[test]
 fn client_import_needs_one_source() {
     let (mut cmd, _home) = taxc();
-    cmd.args(["drive", "client", "import", "--profile", "household"])
+    cmd.args(["drive", "client", "import", "--profile", "primary"])
         .assert()
         .code(2);
 }
@@ -143,11 +143,11 @@ fn migrate_checks_its_source_and_profile_before_anything_runs() {
             "--json",
             "migrate",
             "--profile",
-            "household",
+            "primary",
             "--from",
             "Tax Docs",
         ],
-        vec!["--json", "migrate", "--profile", "household"],
+        vec!["--json", "migrate", "--profile", "primary"],
         vec![
             "--json",
             "migrate",
@@ -176,7 +176,7 @@ fn an_interval_out_of_range_is_a_usage_error_before_anything_asks() {
             "schedule",
             "install",
             "--profile",
-            "household",
+            "primary",
             "--every-hours",
             hours,
         ])

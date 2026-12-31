@@ -39,7 +39,7 @@ pub mod test_support {
 
     use super::{BIN, DRIVE_COMMAND, SCOPES};
 
-    pub const PROFILE: &str = "household";
+    pub const PROFILE: &str = "primary";
 
     /// The fake's synthetic Desktop client JSON.
     pub fn client_json() -> &'static str {
